@@ -79,3 +79,6 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-13: `failpoint()` rejects unknown names with ValueError
 **Alternatives:** exactly the CLAUDE.md behaviour (compare and exit) with no check. **Reason:** a misspelled failpoint never fires, and a crash test using it would pass while testing nothing. The documented behaviour for the five known names is unchanged.
+
+## 2026-10-13: Crash harness design choices
+**Decision:** failpoint children disarm `MINIDB_FAILPOINT` at start and re-arm it after a random 0-4 commits; one database is reused across all runs; `--runs` is the total, split round-robin across 5 failpoints + SIGKILL; batch ids are never reused (the parent passes the next id); the tree root is stored in the header's `catalog_root` until the catalog exists. **Alternatives:** die on the first commit of every run; a fresh database per run; `--runs` per mode. **Reason:** dying on the first commit would leave check (3) ("reported commits are present") with nothing to check in failpoint runs; reusing the database means crashes also hit a large, already-recovered tree and catch damage that only shows up in a later run.

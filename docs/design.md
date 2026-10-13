@@ -353,6 +353,34 @@ failpoint that silently never fires.
 
 TODO: for each scenario, explain in a sentence *why* the outcome is correct.
 
+### 6.5.1 Crash test harness (`tests/crash/crash_test.py`)
+
+The parent runs a child process (the same file with `--child`) that opens the database with recovery and commits
+transactions of 10 rows sharing a batch id (keys `batch*10 .. batch*10+9`), printing and flushing `STARTED b`
+before and `COMMITTED b` after each `commit()` returns. The child dies either at a failpoint (it removes
+`MINIDB_FAILPOINT` from its environment at start and restores it after a random 0-4 commits, so the crash happens
+mid-run) or from a SIGKILL after a random 0.05-0.6 s. `--runs N` is the total number of runs, split round-robin over
+the five failpoints and SIGKILL. After every crash the parent reopens the database (recovery) and checks:
+(1) recovery succeeds and `check_invariants()` passes; (2) every batch has 0 or 10 rows and each row's value matches
+its key; (3) every batch ever reported COMMITTED, in any earlier run, is present; (4) for failpoint runs, the
+in-flight batch is lost or present exactly as the table above says, and the child really died at the failpoint.
+The same database carries over between runs. It stops at the first violating run, keeps the database, and exits 1.
+Until the catalog exists the child stores the tree root in the header's `catalog_root` and uses the batch id as
+the txn id. Tree order is 4, so every transaction splits nodes and dirties several pages.
+
+Result of `--runs 200` (2026-10-13): 0 violations; 29,292 reported commits; 96 in-flight batches lost and 104
+recovered, matching the table; 293,960 rows at the end.
+
+**Checking the checker.** Two deliberately broken versions were run through the harness. "recover() does nothing"
+was caught in run 3 (`after_wal_fsync`, check 4). "Recovery also redoes uncommitted transactions" was caught in
+run 18, but only by a SIGKILL run (check 1 and 3), never by `mid_wal_write`.
+
+**Harness limitations.**
+- `mid_wal_write` always tears the *first* record of a commit, so the failpoint runs never produce "every page
+  image complete, COMMIT torn". Only SIGKILL runs hit that state, and only by chance. (The unit test
+  `test_truncated_at_every_byte_of_last_record` does cover it deterministically.)
+- Like all process-kill tests it cannot detect a missing `fsync` (see 6.7).
+
 ### 6.6 Why `fsync`?
 
 TODO: what does the OS do with a `write()` call, what is the page cache, and what can be lost on power failure without `fsync`? Mention the cost, which you will measure in the benchmarks.
