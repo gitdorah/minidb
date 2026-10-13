@@ -106,3 +106,12 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-13: Parser checks syntax only; AST uses its own `ColumnDef`
 **Alternatives:** validate PRIMARY KEY rules in the parser; reuse `catalog.Column`. **Reason:** the catalog already enforces schema rules with messages that know the schema; doing it twice would let the two drift apart. A separate `ColumnDef` keeps `minidb/sql/parser.py` independent of storage modules.
+
+## 2026-10-14: Benchmark "fsync off" for MiniDB patches `os.fsync` in the benchmark process
+**Alternatives:** add a `durable=False` option to the engine. **Reason:** the engine should not have a switch that silently breaks durability; the benchmark only needs it for one measurement. `wal.py` and `pager.py` both call `os.fsync` through the `os` module, so `mock.patch("os.fsync")` covers both. SQLite uses its own `PRAGMA synchronous=OFF`.
+
+## 2026-10-14: SQLite baseline configuration
+**Decision:** WAL mode, `synchronous=FULL` (durable at every commit, like MiniDB), `id INTEGER PRIMARY KEY` (the rowid B-tree, the closest match to MiniDB's clustered primary-key tree), no index on `name`, one `execute()` per row. **Alternatives:** default rollback journal; `executemany()`; a separate `CREATE INDEX` on `id`. **Reason:** closest like-for-like comparison. An extra index on an `INTEGER PRIMARY KEY` would be redundant. `executemany()` would measure a faster bulk API that MiniDB does not have.
+
+## 2026-10-14: Benchmarks measure a warm cache and report the median of 5 repeats
+**Alternatives:** cold cache (drop OS caches between runs); mean with standard deviation. **Reason:** MiniDB's page cache never evicts, so a cold MiniDB run would only be cold for the first touch of each page; warm measures what the experiments are about (cost of each access path). The median ignores one-off spikes (GC, OS scheduling); min and max are kept in the CSV.
