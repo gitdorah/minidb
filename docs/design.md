@@ -407,9 +407,41 @@ TODO: what does the OS do with a `write()` call, what is the page cache, and wha
 
 ## 7. Transactions
 
+Code: `minidb/catalog.py`. Tests: `tests/test_catalog.py`.
+
 - `BEGIN` starts a transaction; `COMMIT` runs the protocol in 6.3; `ROLLBACK` discards the dirty pages.
 - Statements outside an explicit transaction run in **auto-commit** mode (one statement = one transaction).
 - Single writer: no locking is needed.
+
+### 7.1 Catalog (as built)
+
+The catalog is its own B+ Tree in the database file; its root page id is the header's `catalog_root`.
+Key = table id (1, 2, 3, ... assigned as max + 1), because tree keys are integers. Value = encoded schema:
+
+```
+name_len u8 | name utf-8 | root_page_id u32 | num_columns u8 |
+num_columns x (name_len u8 | name utf-8 | type u8 (1=INT, 2=TEXT) | flags u8 (bit 0 = PRIMARY KEY))
+```
+
+An entry must fit `MAX_ROW_BYTES` (256), which limits how many columns a table can have and how long their
+names can be. `Catalog` keeps a dict name -> schema built from the tree; `reload()` rebuilds it (needed after
+ROLLBACK). The catalog tree is created by the first `create_table`, not when the database is opened, so opening
+writes nothing.
+
+**Schema rules** (`InvalidSchemaError`, a `ValueError`): non-empty table and column names of at most 255 bytes,
+at least one column, unique column names, types `INT` or `TEXT` only, exactly one `PRIMARY KEY` column and it must
+be `INT`. A taken name raises `TableExistsError`. All checks, including the size of the stored entry, run before
+the first page write.
+
+**Row format** (value in each table's tree, key = primary key): columns in declaration order, `INT` as i64,
+`TEXT` as u16 byte length + UTF-8. The primary key is stored in the row too. No NULLs. A wrong number of values
+or a wrong type raises `InvalidRowError` (bool is rejected for INT); a row over 256 bytes raises
+`RowTooLargeError`. Names are case-sensitive.
+
+**Root changes.** After every insert or delete, `Database` compares the tree's root with the catalog entry. If
+the root split or collapsed, `Catalog.set_root` rewrites the entry (B+ Tree delete + insert). If that makes the
+catalog tree's own root move, the header's `catalog_root` is updated. All of these are dirty pages of the same
+transaction, so the table tree, its catalog entry and the header commit or roll back together.
 
 | ACID property | How MiniDB provides it |
 |---|---|

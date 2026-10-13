@@ -82,3 +82,9 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-13: Crash harness design choices
 **Decision:** failpoint children disarm `MINIDB_FAILPOINT` at start and re-arm it after a random 0-4 commits; one database is reused across all runs; `--runs` is the total, split round-robin across 5 failpoints + SIGKILL; batch ids are never reused (the parent passes the next id); the tree root is stored in the header's `catalog_root` until the catalog exists. **Alternatives:** die on the first commit of every run; a fresh database per run; `--runs` per mode. **Reason:** dying on the first commit would leave check (3) ("reported commits are present") with nothing to check in failpoint runs; reusing the database means crashes also hit a large, already-recovered tree and catch damage that only shows up in a later run.
+
+## 2026-10-13: Catalog is a B+ Tree keyed by table id, cached in a dict by name
+**Alternatives:** a dedicated catalog page with a fixed table array; keying by a hash of the name. **Reason:** reuses the B+ Tree (no new page format), grows past one page, and root changes of the catalog itself use the same mechanism as table trees. Integer table ids avoid hash collisions; name lookup goes through an in-memory dict rebuilt by `reload()`. Entries share the 256-byte row limit, which caps schema size.
+
+## 2026-10-13: Primary key stored in the row as well as as the tree key
+**Alternatives:** store only the non-key columns in the value. **Reason:** a row decodes on its own and `encode_row`/`decode_row` treat every column the same way. Costs 8 bytes of the 256-byte row limit.
