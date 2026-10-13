@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minidb"
+version = "0.1.0"
+description = "A small, educational, disk-based database engine in pure Python."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []  # the engine is standard library only
+
+[project.optional-dependencies]
+dev = ["pytest"]
+bench = ["matplotlib"]
+
+[tool.setuptools.packages.find]
+include = ["minidb*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

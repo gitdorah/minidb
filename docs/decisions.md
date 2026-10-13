@@ -1,0 +1,3 @@
+# Design Decisions
+
+Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...

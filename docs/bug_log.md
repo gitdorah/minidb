@@ -1,0 +1,3 @@
+# Bug Log
+
+Format: `## <short title>` then **Symptom:** ... **Root cause:** ... **Fix:** ... **Caught by test:** ...

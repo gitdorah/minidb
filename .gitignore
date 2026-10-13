@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# MiniDB data files
+*.db
+*.wal
+
+# Benchmark output
+benchmarks/out/
+
+# OS / editor
+.DS_Store
