@@ -79,16 +79,19 @@ TODO: describe in your own words what each layer is responsible for and what it 
 | free_list_head | u32 | 4 | first free page id (0 = none) |
 | reserved | | rest | zero-filled |
 
-### 4.3 B+ Tree node page, proposed
+### 4.3 B+ Tree node page (as built)
 
 | Field | Type | Size | Meaning |
 |---|---|---|---|
 | node_type | u8 | 1 | 0 = leaf, 1 = internal |
 | num_keys | u16 | 2 | number of keys in this node |
 | next_leaf | u32 | 4 | next leaf page id (leaf only, 0 = none) |
-| cells | | rest | keys and values (leaf) or keys and child page ids (internal) |
+| cells | | rest | see below; unused space is zero-filled |
 
-- Keys are `i64`. Leaf values are serialized rows, at most `MAX_ROW_BYTES` each. TODO: choose the number and justify it.
+- **Leaf cells:** `num_keys` x (`key i64` | `value_len u16` | `value bytes`), packed back to back.
+- **Internal cells:** `num_keys` x `key i64`, then `num_keys + 1` x `child page id u32`.
+- Keys are `i64`. Leaf values are serialized rows, at most `MAX_VALUE_BYTES = 256` each (provisional, see
+  `decisions.md`). TODO: justify the number in your own words.
 - TODO: draw one leaf page and one internal page as byte diagrams with a small worked example.
 
 ### 4.4 Page cache and dirty set
@@ -102,17 +105,126 @@ TODO: explain in your own words what "no-steal" means and why it makes rollback 
 
 ## 5. B+ Tree
 
-- **Order / capacity:** TODO (max keys per node, derived from page size and key/row size).
-- **Search:** descend from the root choosing the child by key comparison; at the leaf, binary search.
-- **Insert:** insert into the leaf; if it overflows, split and push the middle key up. Splits can cascade to the root, which creates a new root.
-- **Range scan:** find the starting leaf, then follow `next_leaf` pointers.
-- **Delete:** TODO. State whether you implemented borrow/merge or lazy delete (no rebalancing). If lazy, say what that does to space usage.
+Code: `minidb/btree.py`. Tests: `tests/test_btree.py`.
+
+### 5.1 Interface
+
+| Call | Behaviour |
+|---|---|
+| `BTree.create(pager, order=16)` | allocates one empty leaf page as the root |
+| `BTree(pager, root_page_id, order=16)` | reopens an existing tree; nothing is read until first use |
+| `insert(key, value)` | `DuplicateKeyError` if the key exists; `ValueError` if the key is outside i64 or the value is over 256 bytes |
+| `search(key)` | value bytes, or `None` |
+| `delete(key)` | `KeyNotFoundError` if the key is absent |
+| `range_scan(low, high, low_inclusive, high_inclusive)` | generator of `(key, value)` in key order; `None` = unbounded; defaults are inclusive |
+| `height()` | number of levels; 1 = the root is a leaf |
+| `check_invariants()` | raises `BTreeInvariantError` on the first broken rule |
+| `read_node(page_id)` / `write_node(node)` | low-level node access, used by tests and the invariant checker |
+
+The tree's only state is `root_page_id` and `order`. **`root_page_id` changes** when the root splits or collapses,
+so whoever owns the tree (the catalog) must read it after each change and persist it. The order is not stored on
+disk; the caller must pass the same order when reopening.
+
+### 5.2 Order and capacity
+
+- `order` = maximum number of children of a node, so every node holds at most `order - 1` keys.
+  The same order applies to leaves and internal nodes.
+- Minimum keys for a **non-root** node: leaf `ceil((order-1)/2)`, internal `ceil(order/2) - 1`.
+  These are chosen so a split always gives two legal halves and a merge of an underfull node with a
+  minimal sibling always fits in one node.
+- Root: a root leaf may have 0 keys (empty tree); a root internal node has at least 1 key.
+- `order < 3` or `order > DEFAULT_ORDER` raises `ValueError`.
+
+| order | max keys | min keys (leaf) | min keys (internal) |
+|---|---|---|---|
+| 3 | 2 | 1 | 1 |
+| 4 | 3 | 2 | 1 |
+| 5 | 4 | 2 | 2 |
+| 16 (default) | 15 | 8 | 7 |
+
+**How `DEFAULT_ORDER = 16` is derived.** `MAX_VALUE_BYTES = 256`. A leaf with `n` keys needs
+`7 + n * (8 + 2 + value_len)` bytes (header + key + length prefix + value). With 15 maximum-size values that is
+3997 bytes, which fits in 4096; 16 values would need 4263. An internal node with `n` keys needs
+`7 + 8n + 4(n+1)` bytes, which allows up to 340 keys, so the leaf limit decides the order. A node that briefly
+holds `order` keys just before splitting exists only in memory and is never written.
+
+### 5.3 Separator rule
+
+With separators `k0 < k1 < ...` and children `c0, c1, ...`: keys in `c0` are `< k0`, keys in `ci` are
+`>= k(i-1)` and `< ki`, and keys in the last child are `>=` the last separator. A key equal to a separator
+therefore lives in the right child, and the descent picks child `bisect_right(keys, key)`.
+
+### 5.4 Operations
+
+- **Search:** descend from the root using `bisect_right` in each internal node; in the leaf, `bisect_left` to
+  find the key.
+- **Insert:** descend to the leaf, recording the path of (parent, child index) (nodes have no parent pointers).
+  The duplicate check happens before anything is modified. Insert the key in sorted position. If the leaf now has
+  `order` keys:
+  - `split_leaf`: the left half keeps `len // 2` keys, the rest move to a newly allocated leaf, which is linked
+    in after the old one (`next_leaf`). The right leaf's first key is **copied** up as the separator.
+  - The parent gets the separator at `keys[child_index]` and the new page at `children[child_index + 1]`.
+    If the parent overflows, `split_internal`: the middle key is **moved** up (neither half keeps it).
+  - If the root splits, `_grow_root` allocates a new root with one key and two children. This is the only way
+    the tree gets taller.
+- **Range scan:** descend once to the leaf for `low` (or the leftmost leaf if `low` is `None`), start at
+  `bisect_left` (inclusive) or `bisect_right` (exclusive), then follow `next_leaf` until a key passes `high`
+  or the chain ends. Never climbs back up the tree.
+- **Delete:** full rebalancing, not lazy delete. Remove the key from its leaf. Then, walking up the recorded
+  path while the current node is below its minimum:
+  1. **Borrow from the left sibling** if it has more than the minimum, else
+  2. **borrow from the right sibling** if it has more than the minimum, else
+  3. **merge with the left sibling** if there is one, else
+  4. **merge with the right sibling**.
+
+  Only siblings under the same parent are considered.
+  - Leaf borrow: one key/value moves across; the separator between the two leaves is set to the right leaf's
+    new first key.
+  - Internal borrow is a rotation: the separator comes down into the underfull node together with the
+    sibling's nearest child, and the sibling's nearest key goes up as the new separator.
+  - Merge always folds the right node into the left one. Leaves: entries are concatenated and the left leaf
+    takes the right leaf's `next_leaf`. Internal: the separator is pulled down between the two key lists.
+    The separator and the right child pointer are removed from the parent, and the right page is returned to
+    the pager's free list. The parent may now be underfull, so the walk continues upward.
+  - Finally, if the root is an internal node with no keys, its only child becomes the root and the old root
+    page is freed. This is the only way the tree gets shorter.
+
+  A separator equal to a deleted key is **not** updated; the separator rule still holds because removing keys
+  never pushes a key outside its bounds.
+
+  TODO: explain in your own words why borrow is tried before merge.
 
 TODO: include a worked example of a leaf split with order 4, as before/after ASCII diagrams.
 
 **Why a B+ Tree and not a binary tree or hash index?** TODO (disk pages, fan-out, tree height, range queries).
 
-**Invariants checked by `check_invariants()`:** keys sorted within nodes; separator keys correct; all leaves at the same depth; leaf chain in sorted order; node occupancy within bounds.
+### 5.5 Invariants checked by `check_invariants()`
+
+Walks every page from the root and raises `BTreeInvariantError` (not `assert`, so it still runs under
+`python -O`) if any of these fail:
+- keys strictly increasing within each node;
+- every key within the bounds given by its ancestors' separators (separator correctness);
+- node occupancy between the minimum (non-root) and `order - 1`; internal root has at least 1 key;
+- internal nodes have exactly `len(keys) + 1` children; leaves have one value per key;
+- no page is reachable twice;
+- all leaves at the same depth;
+- following `next_leaf` from the first leaf visits exactly the leaves in tree order and ends at 0,
+  and the keys along the chain are strictly increasing.
+
+Tests corrupt a node on purpose (unsorted leaf, wrong separator, broken chain, underfull, overfull) to show
+that the checker detects each case.
+
+### 5.6 Limitations (as built)
+
+- The order is not stored on disk; reopening with a different order is not detected.
+- One order for leaves and internal nodes: internal nodes could hold 340 keys but are capped at 15, so the tree
+  is taller than necessary.
+- Values above `MAX_VALUE_BYTES` (256) are rejected; there are no overflow pages. The 256 limit is provisional.
+- Only `insert` checks that the key fits in i64. `search` and `delete` with an out-of-range key simply do not
+  find it.
+- Modifying the tree while a `range_scan` generator is open is undefined.
+- `check_invariants()` reads every page; it is a testing tool, not something to run per operation.
+- Depends on the minimal, not yet separately tested pager (see `decisions.md`).
 
 ---
 
