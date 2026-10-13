@@ -18,18 +18,22 @@ Terminology used in these tests (the implementation must match it):
 from __future__ import annotations
 
 import random
+import struct
 from pathlib import Path
 from typing import Callable
 
 import pytest
 
 from minidb.btree import (
+    DEFAULT_ORDER,
+    MAX_ROW_BYTES,
     BTree,
     BTreeInvariantError,
     DuplicateKeyError,
     KeyNotFoundError,
+    RowTooLargeError,
 )
-from minidb.pager import Pager
+from minidb.pager import PAGE_SIZE, Pager
 
 I64_MIN = -(2**63)
 I64_MAX = 2**63 - 1
@@ -521,6 +525,133 @@ def test_reopen_after_close(tmp_path: Path) -> None:
         assert reopened.search(3) is None
     finally:
         reopened_pager.close()
+
+
+@pytest.mark.parametrize("order", [4, DEFAULT_ORDER])
+def test_10000_keys_survive_flush_close_reopen(tmp_path: Path, order: int) -> None:
+    """Build a large tree, flush, close, reopen with a fresh pager, check every key.
+
+    The reopened tree shares no Python objects with the original: everything
+    it knows comes from the page bytes on disk and the root page id.
+    """
+    path = tmp_path / "big.db"
+    keys = list(range(10_000))
+    random.Random(42).shuffle(keys)
+
+    pager = Pager(path)
+    tree = BTree.create(pager, order=order)
+    insert_all(tree, keys)
+    tree.check_invariants()
+    root, height = tree.root_page_id, tree.height()
+    pager.flush()
+    pager.close()
+
+    reopened_pager = Pager(path)
+    try:
+        reopened = BTree(reopened_pager, root_page_id=root, order=order)
+        reopened.check_invariants()
+        assert reopened.height() == height
+        for key in range(10_000):
+            assert reopened.search(key) == value_for(key), key
+        assert reopened.search(10_000) is None
+        assert scanned_keys(reopened) == list(range(10_000))
+    finally:
+        reopened_pager.close()
+
+
+# ---------------------------------------------------------------------------
+# Row size limit
+# ---------------------------------------------------------------------------
+
+
+def test_row_of_exactly_max_bytes_is_accepted(make_tree) -> None:
+    tree = make_tree()
+    row = b"x" * MAX_ROW_BYTES
+    tree.insert(1, row)
+    assert tree.search(1) == row
+
+
+@pytest.mark.parametrize("size", [MAX_ROW_BYTES + 1, PAGE_SIZE, 10 * PAGE_SIZE])
+def test_row_over_max_bytes_is_rejected_clearly(make_tree, size: int) -> None:
+    tree = make_tree()
+    with pytest.raises(RowTooLargeError, match=f"{size} bytes.*{MAX_ROW_BYTES}"):
+        tree.insert(1, b"x" * size)
+    assert tree.search(1) is None
+    tree.check_invariants()
+
+
+def test_row_too_large_is_a_value_error(make_tree) -> None:
+    # Callers that only care about "bad input" can catch ValueError.
+    with pytest.raises(ValueError):
+        make_tree().insert(1, b"x" * (MAX_ROW_BYTES + 1))
+
+
+def test_default_order_holds_max_size_rows_on_disk(tmp_path: Path) -> None:
+    """Worst case for page space: every row is MAX_ROW_BYTES at the default order.
+
+    Every leaf is at most full, so if any full leaf did not fit in 4096
+    bytes write_node would raise. Then check the rows survive a reopen.
+    """
+    path = tmp_path / "wide.db"
+    pager = Pager(path)
+    tree = BTree.create(pager)
+    rows = {k: bytes([k % 256]) * MAX_ROW_BYTES for k in range(500)}
+    for key, row in rows.items():
+        tree.insert(key, row)
+    root = tree.root_page_id
+    pager.flush()
+    pager.close()
+
+    reopened_pager = Pager(path)
+    try:
+        reopened = BTree(reopened_pager, root_page_id=root)
+        reopened.check_invariants()
+        assert list(reopened.range_scan()) == sorted(rows.items())
+    finally:
+        reopened_pager.close()
+
+
+# ---------------------------------------------------------------------------
+# On-page layout (docs/design.md 4.3), checked from raw page bytes
+# ---------------------------------------------------------------------------
+#
+# These decode pages with struct directly instead of using read_node(), so
+# they pin the documented byte layout, not just "encode and decode agree".
+
+
+def test_leaf_page_layout(make_tree, pager: Pager) -> None:
+    tree = make_tree(order=4)
+    tree.insert(5, b"ab")
+    tree.insert(-1, b"")
+    raw = pager.read_page(tree.root_page_id)
+
+    node_type, num_keys, next_leaf = struct.unpack_from("<BHI", raw, 0)
+    assert (node_type, num_keys, next_leaf) == (0, 2, 0)
+    # Cells: key i64 | value_len u16 | value bytes, in key order.
+    assert struct.unpack_from("<qH", raw, 7) == (-1, 0)
+    assert struct.unpack_from("<qH", raw, 17) == (5, 2)
+    assert raw[27:29] == b"ab"
+    assert raw[29:] == bytes(PAGE_SIZE - 29)  # rest zero-filled
+
+
+def test_internal_page_layout(make_tree, pager: Pager) -> None:
+    tree = make_tree(order=4)
+    insert_all(tree, [10, 20, 30, 40])  # 4 keys > 3: one leaf split
+    raw = pager.read_page(tree.root_page_id)
+
+    node_type, num_keys, next_leaf = struct.unpack_from("<BHI", raw, 0)
+    assert (node_type, num_keys, next_leaf) == (1, 1, 0)
+    (separator,) = struct.unpack_from("<q", raw, 7)
+    left_id, right_id = struct.unpack_from("<2I", raw, 15)
+    assert separator == 30  # first key of the right leaf, copied up
+    assert raw[23:] == bytes(PAGE_SIZE - 23)
+
+    left = pager.read_page(left_id)
+    right = pager.read_page(right_id)
+    # Left leaf: keys 10, 20 and next_leaf points at the right leaf.
+    assert struct.unpack_from("<BHI", left, 0) == (0, 2, right_id)
+    assert struct.unpack_from("<BHI", right, 0) == (0, 2, 0)
+    assert struct.unpack_from("<q", right, 7) == (30,)
 
 
 # ---------------------------------------------------------------------------

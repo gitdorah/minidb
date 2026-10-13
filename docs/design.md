@@ -65,19 +65,33 @@ TODO: describe in your own words what each layer is responsible for and what it 
 
 ### 4.1 File layout
 
+Code: `minidb/pager.py`. Tests: `tests/test_pager.py`.
+
 - The database file is an array of fixed-size **4096-byte pages**. Page `n` lives at byte offset `n * 4096`.
 - Page 0 is the **header page**. All other pages are B+ Tree nodes or free pages.
+- Page id 0 doubles as "no page" (`NO_PAGE`) in every pointer field, since no data page can have id 0.
+- A missing or zero-length file is a new database. Creating it writes nothing; the header is built in memory
+  and reaches the file at the first `flush()`.
 
-### 4.2 Header page (page 0), proposed
+### 4.2 Header page (page 0), as built
 
-| Field | Type | Size | Meaning |
-|---|---|---|---|
-| magic | bytes | 8 | `MINIDB01`, identifies the file format |
-| page_size | u32 | 4 | 4096 |
-| num_pages | u32 | 4 | total pages in file |
-| catalog_root | u32 | 4 | root page id of the catalog B+ Tree |
-| free_list_head | u32 | 4 | first free page id (0 = none) |
-| reserved | | rest | zero-filled |
+| Offset | Field | Type | Size | Meaning |
+|---|---|---|---|---|
+| 0 | magic | bytes | 8 | `MINIDB01`, identifies the file format |
+| 8 | page_size | u32 | 4 | 4096 |
+| 12 | num_pages | u32 | 4 | total pages, including page 0 |
+| 16 | catalog_root | u32 | 4 | root page id of the catalog B+ Tree (0 = not set) |
+| 20 | free_list_head | u32 | 4 | first free page id (0 = none) |
+| 24 | reserved | | rest | zero-filled |
+
+**Validation on open** (raises `PagerError`, never modifies the file): file shorter than one page, wrong magic
+(both reported as "not a MiniDB database"), page size other than 4096, `num_pages < 1`. The file size is *not*
+checked against `num_pages`; a page that is missing or cut short on disk raises `PagerError` ("truncated") when
+it is read.
+
+**Free list.** A freed page stores the next free page id in its first 4 bytes; `free_list_head` points to the
+most recently freed page. `allocate_page()` pops from this list first (LIFO) and only grows the file when it is
+empty. Reused pages are zero-filled.
 
 ### 4.3 B+ Tree node page (as built)
 
@@ -90,16 +104,32 @@ TODO: describe in your own words what each layer is responsible for and what it 
 
 - **Leaf cells:** `num_keys` x (`key i64` | `value_len u16` | `value bytes`), packed back to back.
 - **Internal cells:** `num_keys` x `key i64`, then `num_keys + 1` x `child page id u32`.
-- Keys are `i64`. Leaf values are serialized rows, at most `MAX_VALUE_BYTES = 256` each (provisional, see
-  `decisions.md`). TODO: justify the number in your own words.
+- Keys are `i64`. Leaf values are serialized rows, at most `MAX_ROW_BYTES = 256` each (see `decisions.md`).
+  Larger rows raise `RowTooLargeError` (a `ValueError`). TODO: justify the number in your own words.
 - TODO: draw one leaf page and one internal page as byte diagrams with a small worked example.
 
 ### 4.4 Page cache and dirty set
 
-- The pager keeps a dict `page_id -> bytearray` of loaded pages and a set of dirty page ids.
-- **No-steal policy:** dirty pages are never written to the database file before commit.
+- The pager keeps a dict `page_id -> bytes` of every page loaded or written (`_cache`) and a set of page ids
+  changed since the last flush (`_dirty`, exposed sorted as `dirty_page_ids`).
+- **No-steal policy:** `write_page`, `allocate_page`, `free_page` and setting `catalog_root` only change the
+  cache and the dirty set. **`flush()` is the only method that changes the file**: it writes dirty pages in
+  page-id order, calls `fsync`, and clears the dirty set.
+- **`close()` does not flush.** Closing without `flush()` discards every change since the last flush. Page 0 is
+  owned by the pager: `write_page(0, ...)` raises, and header fields change only through `allocate_page`,
+  `free_page` and `catalog_root`.
+- `read_page` returns immutable `bytes` and `write_page` copies its input, so a page can only change through
+  `write_page`, the one place that marks it dirty.
+- The cache is unbounded: nothing is ever evicted.
 
 TODO: explain in your own words what "no-steal" means and why it makes rollback trivial.
+
+**Limitations (as built).**
+- `flush()` is not atomic. A crash part-way leaves some pages new and some old; the WAL is what will make
+  that recoverable. Until the WAL exists nothing protects against this.
+- Freeing a page twice, or freeing a page still in use, is not detected and corrupts the free list.
+- The cache is unbounded, so the whole working set (not just the dirty pages) stays in memory.
+- The file size is not compared with `num_pages` on open.
 
 ---
 
@@ -113,7 +143,7 @@ Code: `minidb/btree.py`. Tests: `tests/test_btree.py`.
 |---|---|
 | `BTree.create(pager, order=16)` | allocates one empty leaf page as the root |
 | `BTree(pager, root_page_id, order=16)` | reopens an existing tree; nothing is read until first use |
-| `insert(key, value)` | `DuplicateKeyError` if the key exists; `ValueError` if the key is outside i64 or the value is over 256 bytes |
+| `insert(key, value)` | `DuplicateKeyError` if the key exists; `ValueError` if the key is outside i64; `RowTooLargeError` (a `ValueError`) if the row is over `MAX_ROW_BYTES` = 256 bytes |
 | `search(key)` | value bytes, or `None` |
 | `delete(key)` | `KeyNotFoundError` if the key is absent |
 | `range_scan(low, high, low_inclusive, high_inclusive)` | generator of `(key, value)` in key order; `None` = unbounded; defaults are inclusive |
@@ -142,7 +172,7 @@ disk; the caller must pass the same order when reopening.
 | 5 | 4 | 2 | 2 |
 | 16 (default) | 15 | 8 | 7 |
 
-**How `DEFAULT_ORDER = 16` is derived.** `MAX_VALUE_BYTES = 256`. A leaf with `n` keys needs
+**How `DEFAULT_ORDER = 16` is derived.** `MAX_ROW_BYTES = 256`. A leaf with `n` keys needs
 `7 + n * (8 + 2 + value_len)` bytes (header + key + length prefix + value). With 15 maximum-size values that is
 3997 bytes, which fits in 4096; 16 values would need 4263. An internal node with `n` keys needs
 `7 + 8n + 4(n+1)` bytes, which allows up to 340 keys, so the leaf limit decides the order. A node that briefly
@@ -219,12 +249,11 @@ that the checker detects each case.
 - The order is not stored on disk; reopening with a different order is not detected.
 - One order for leaves and internal nodes: internal nodes could hold 340 keys but are capped at 15, so the tree
   is taller than necessary.
-- Values above `MAX_VALUE_BYTES` (256) are rejected; there are no overflow pages. The 256 limit is provisional.
+- Rows above `MAX_ROW_BYTES` (256) are rejected; there are no overflow pages.
 - Only `insert` checks that the key fits in i64. `search` and `delete` with an out-of-range key simply do not
   find it.
 - Modifying the tree while a `range_scan` generator is open is undefined.
 - `check_invariants()` reads every page; it is a testing tool, not something to run per operation.
-- Depends on the minimal, not yet separately tested pager (see `decisions.md`).
 
 ---
 

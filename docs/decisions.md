@@ -34,3 +34,27 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-13: The tree stores only its root page id; order is passed in by the caller
 **Alternatives:** store the order (and root) in a tree metadata page. **Reason:** the catalog will already persist one root page id per table, so the tree needs no extra page. Cost: the caller must persist `root_page_id` after every insert/delete (it changes when the root splits or collapses) and must reopen with the same order. A mismatched order is not detected.
+
+## 2026-10-13: Pager now implemented test-first (follows up "Minimal pager written ahead of its own tests")
+**Alternatives:** none. **Reason:** `tests/test_pager.py` now exists (34 tests). The pager gained `catalog_root`, `dirty_page_ids`, header-page protection, use-after-close errors and stricter header validation.
+
+## 2026-10-13: `close()` discards unflushed changes instead of flushing
+**Alternatives:** `close()` flushes dirty pages. **Reason:** under no-steal only a commit may write pages to the file, and a commit must log them to the WAL first. A flushing `close()` would bypass the WAL and make "close without commit" act like a commit. So "close and reopen preserves all data" means all *flushed* data.
+
+## 2026-10-13: A new database writes nothing to disk until the first `flush()`
+**Alternatives:** write the header page immediately on create. **Reason:** keeps the rule "only `flush()` writes the file" with no exceptions. A zero-length file is therefore treated as a new, empty database.
+
+## 2026-10-13: Page 0 cannot be written through `write_page`
+**Alternatives:** allow it. **Reason:** the header fields are cached as attributes; a raw write would make the bytes and the attributes disagree. Header changes go through `allocate_page`, `free_page` and the `catalog_root` setter.
+
+## 2026-10-13: Free list is a LIFO stack threaded through the free pages
+**Alternatives:** a bitmap page; never reuse pages. **Reason:** costs no extra pages and one header field. Double-free is not detected (documented limitation).
+
+## 2026-10-13: No file-size check against `num_pages` on open
+**Alternatives:** reject the file if it is shorter than `num_pages * 4096`. **Reason:** WAL recovery may need to open a file left short by a crash during `flush()`. A missing page is reported as "truncated" when it is read instead.
+
+## 2026-10-13: `MAX_ROW_BYTES = 256` (final; replaces the provisional `MAX_VALUE_BYTES = 256` entry)
+**Alternatives:** 128 bytes (order 30, 29 rows per leaf); 512 bytes (order 8, 7 rows per leaf); separate leaf and internal capacities so the internal fan-out is not limited by row size. **Reason:** with one order for every node, the worst-case row size sets the fan-out of the whole tree. 256 bytes still fits a demo row such as (INT id, a name, an email) several times over, and keeps 15 rows per leaf (3997 of 4096 bytes when every row is maximum size). 512 would halve the fan-out and make the tree noticeably taller; 128 is tight for TEXT columns. Larger rows raise `RowTooLargeError` (subclass of `BTreeError` and `ValueError`), whose message gives the actual size and the limit. Renamed to `MAX_ROW_BYTES` to match CLAUDE.md.
+
+## 2026-10-13: No in-memory B+ Tree variant
+**Alternatives:** keep an object-reference tree alongside the page-backed one and parametrize the tests over both. **Reason:** the tree was page-backed from the first implementation (children are page ids, nodes are `struct`-encoded pages read and written through the pager), so there was no in-memory version to refactor from. Writing one only to test it would add code with no other use. The page layout is pinned instead by tests that decode raw page bytes.

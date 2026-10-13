@@ -32,10 +32,11 @@ from minidb.pager import NO_PAGE, PAGE_SIZE, Pager
 I64_MIN = -(2**63)
 I64_MAX = 2**63 - 1
 
-# Provisional upper bound on a stored value (a serialized row). Together with
-# the page size it decides the largest order whose fullest node still fits in
-# one page. See docs/decisions.md.
-MAX_VALUE_BYTES = 256
+# Largest serialized row a leaf may store. There are no overflow pages, so a
+# full leaf of maximum-size rows must fit in one page; this limit therefore
+# decides DEFAULT_ORDER. 256 bytes leaves room for an INT key plus a few short
+# TEXT columns while keeping 15 rows per leaf. See docs/decisions.md.
+MAX_ROW_BYTES = 256
 
 LEAF = 0
 INTERNAL = 1
@@ -60,6 +61,13 @@ class DuplicateKeyError(BTreeError):
 
 class KeyNotFoundError(BTreeError):
     """Raised when deleting a key that is not in the tree."""
+
+
+class RowTooLargeError(BTreeError, ValueError):
+    """Raised when a row is larger than MAX_ROW_BYTES.
+
+    Also a ValueError, since it is bad input rather than a broken tree.
+    """
 
 
 class BTreeInvariantError(BTreeError):
@@ -106,7 +114,7 @@ def largest_order_that_fits() -> int:
     def fits(order: int) -> bool:
         max_keys = order - 1
         return (
-            leaf_bytes_needed(max_keys, MAX_VALUE_BYTES) <= PAGE_SIZE
+            leaf_bytes_needed(max_keys, MAX_ROW_BYTES) <= PAGE_SIZE
             and internal_bytes_needed(max_keys) <= PAGE_SIZE
         )
 
@@ -116,7 +124,7 @@ def largest_order_that_fits() -> int:
     return order
 
 
-DEFAULT_ORDER = largest_order_that_fits()  # 16 with 4 KB pages and 256-byte values
+DEFAULT_ORDER = largest_order_that_fits()  # 16 with 4 KB pages and 256-byte rows
 
 
 class BTree:
@@ -329,8 +337,11 @@ class BTree:
             raise ValueError(f"key {key} does not fit in a signed 64-bit integer")
 
     def _validate_value(self, value: bytes) -> None:
-        if len(value) > MAX_VALUE_BYTES:
-            raise ValueError(f"value is {len(value)} bytes, maximum is {MAX_VALUE_BYTES}")
+        if len(value) > MAX_ROW_BYTES:
+            raise RowTooLargeError(
+                f"row is {len(value)} bytes, the maximum is {MAX_ROW_BYTES} bytes "
+                f"(rows must fit in a leaf page; there are no overflow pages)"
+            )
 
     def split_leaf(self, leaf: Node) -> tuple[int, int]:
         """Split an overflowing leaf in two; return (separator, new right page id).
