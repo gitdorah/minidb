@@ -86,5 +86,14 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 ## 2026-10-13: Catalog is a B+ Tree keyed by table id, cached in a dict by name
 **Alternatives:** a dedicated catalog page with a fixed table array; keying by a hash of the name. **Reason:** reuses the B+ Tree (no new page format), grows past one page, and root changes of the catalog itself use the same mechanism as table trees. Integer table ids avoid hash collisions; name lookup goes through an in-memory dict rebuilt by `reload()`. Entries share the 256-byte row limit, which caps schema size.
 
+## 2026-10-13: `Database` lives in txn.py
+**Alternatives:** a new `minidb/database.py`. **Reason:** the repo layout has no such file and txn.py is responsible for BEGIN/COMMIT/ROLLBACK and auto-commit, which is what `Database` mostly does. The SQL executor will call its table operations.
+
+## 2026-10-13: Rollback via `Pager.discard_changes()`; failed statements decided by `Pager.write_count`
+**Alternatives:** per-statement savepoints (an in-memory undo log of page before-images, SQLite-like); abort the whole transaction on any error (PostgreSQL-like). **Reason:** with no-steal, rollback is "drop the dirty pages and restore the header fields", with no I/O. Validation runs before the first write, so comparing `write_count` before and after a failed statement tells "nothing happened, keep the transaction" from "partly happened, roll back". This keeps user errors in the REPL cheap without building an undo log. Cost: a statement that fails half-way aborts the whole transaction.
+
 ## 2026-10-13: Primary key stored in the row as well as as the tree key
 **Alternatives:** store only the non-key columns in the value. **Reason:** a row decodes on its own and `encode_row`/`decode_row` treat every column the same way. Costs 8 bytes of the 256-byte row limit.
+
+## 2026-10-13: Txn ids are a per-process counter starting at 1
+**Alternatives:** persist the next txn id in the header. **Reason:** txn ids only need to be unique within one WAL lifetime, and recovery empties the WAL on every open.

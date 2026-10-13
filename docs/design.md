@@ -407,7 +407,7 @@ TODO: what does the OS do with a `write()` call, what is the page cache, and wha
 
 ## 7. Transactions
 
-Code: `minidb/catalog.py`. Tests: `tests/test_catalog.py`.
+Code: `minidb/catalog.py`, `minidb/txn.py`. Tests: `tests/test_catalog.py`, `tests/test_txn.py`.
 
 - `BEGIN` starts a transaction; `COMMIT` runs the protocol in 6.3; `ROLLBACK` discards the dirty pages.
 - Statements outside an explicit transaction run in **auto-commit** mode (one statement = one transaction).
@@ -443,6 +443,30 @@ the root split or collapsed, `Catalog.set_root` rewrites the entry (B+ Tree dele
 catalog tree's own root move, the header's `catalog_root` is updated. All of these are dirty pages of the same
 transaction, so the table tree, its catalog entry and the header commit or roll back together.
 
+### 7.2 Database and transactions (as built)
+
+`Database(path)` runs recovery (`open_with_recovery`), loads the catalog, and offers `begin`, `commit`,
+`rollback`, `in_transaction`, `create_table`, `insert`, `delete` (returns whether a row was removed), `get`,
+`scan` (returns a list), `table_names`, `check_invariants`, `close` and use as a context manager. Every table
+operation builds a fresh `BTree` from the catalog entry, so no object can keep a stale root after a rollback.
+
+- **COMMIT** = `wal.commit(pager, wal, txn_id)`. Txn ids come from a per-process counter starting at 1; that is
+  enough because the WAL is empty after recovery.
+- **ROLLBACK** = `pager.discard_changes()` (drop dirty pages, restore the header fields from the last flush; no
+  file I/O) + `catalog.reload()`.
+- **Auto-commit:** a statement with no open transaction commits on success; on any error its changes are
+  discarded and the original error is raised.
+- **Errors inside an explicit transaction:** the pager counts page writes (`write_count`). If a statement fails
+  and the count did not change, nothing happened: the error is raised and the transaction continues. This covers
+  all validation errors (duplicate key, bad row, unknown table, existing table), because they are all checked
+  before the first write. If the count changed, only part of the statement happened and it cannot be undone on
+  its own, so the whole transaction is rolled back and `TransactionAbortedError` is raised (original error as
+  `__cause__`).
+- **Misuse:** `BEGIN` inside a transaction (no nesting), or `COMMIT`/`ROLLBACK` without one, raises
+  `TransactionError` and changes nothing.
+- **Reads** (`get`, `scan`) need no transaction and see the open transaction's own uncommitted writes.
+- **`close()`** with an open transaction discards it.
+
 | ACID property | How MiniDB provides it |
 |---|---|
 | Atomicity | TODO |
@@ -451,6 +475,15 @@ transaction, so the table tree, its catalog entry and the header commit or roll 
 | Durability | TODO |
 
 **Limitations.** A transaction must fit in memory (no-steal). No concurrency. TODO: add more as you discover them.
+- (as built) No statement-level rollback: a statement that fails after changing pages aborts the whole
+  transaction.
+- (as built) If `commit()` itself raises (e.g. an I/O error), the in-memory state is discarded; whatever reached
+  the WAL is recovered on the next open. The `Database` object should be closed and reopened.
+- (as built) No NULLs, no `UPDATE` yet (delete + insert), names are case-sensitive, schemas are limited by the
+  256-byte catalog entry.
+- (as built) The crash harness (6.5.1) still stores its own tree root in `catalog_root` directly instead of
+  using `Database`; it should be moved onto `Database` so it also covers the catalog.
+
 ---
 
 ## 8. SQL layer
