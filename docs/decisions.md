@@ -58,3 +58,24 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-13: No in-memory B+ Tree variant
 **Alternatives:** keep an object-reference tree alongside the page-backed one and parametrize the tests over both. **Reason:** the tree was page-backed from the first implementation (children are page ids, nodes are `struct`-encoded pages read and written through the pager), so there was no in-memory version to refactor from. Writing one only to test it would add code with no other use. The page layout is pinned instead by tests that decode raw page bytes.
+
+## 2026-10-13: `recover()` lives in wal.py and writes the .db file directly, not through the Pager
+**Alternatives:** recovery in txn.py (proposed earlier); recovery via `Pager.write_page` + `flush`. **Reason:** after a crash at `mid_db_write`, page 0 may be stale or the file shorter than `num_pages` says, and the Pager may refuse to open it or misread it. Raw page-offset writes need nothing from the file. wal.py's responsibility already included recovery. `open_with_recovery(db_path)` is the single safe entry point: recover, then open Pager and WAL.
+
+## 2026-10-13: `commit()` is a function in wal.py taking (pager, wal, txn_id)
+**Alternatives:** `Pager.commit()` owning the WAL; commit inside txn.py. **Reason:** keeps both halves of the protocol (6.3 and 6.4) in one file, keeps the pager free of WAL knowledge, and avoids a pager <-> wal import cycle (wal needs `PAGE_SIZE`). txn.py will call it and add BEGIN/ROLLBACK and txn ids.
+
+## 2026-10-13: Opening a WAL cuts off a torn tail
+**Alternatives:** leave the tail and append after it. **Reason:** the reader stops at the garbage, so anything appended after it, including fsynced COMMITs, would be lost. The cut is not fsynced; if lost, the next open cuts again.
+
+## 2026-10-13: Each record type has exactly one legal `payload_len`; type codes 1 and 2, 0 unused
+**Alternatives:** trust `payload_len` and rely on the CRC alone. **Reason:** a corrupt length could otherwise make the reader try to read gigabytes before the CRC check. Code 0 unused so zero-filled (never written) space can never parse.
+
+## 2026-10-13: `mid_wal_write` fires between the two halves of a record; `mid_db_write` after the first page
+**Alternatives:** fire between whole records / between whole pages. **Reason:** produces a genuinely torn WAL record and a genuinely mixed old/new database, the hardest cases recovery must handle. Both flush Python's buffer before the failpoint so the bytes reach the OS and survive `os._exit`.
+
+## 2026-10-13: WAL truncate is not fsynced; a commit with no dirty pages writes nothing
+**Alternatives:** fsync after truncate; always log a COMMIT. **Reason:** an undone truncate only causes a harmless repeat of idempotent redo, so the extra fsync buys nothing. A read-only transaction has nothing to make durable.
+
+## 2026-10-13: `failpoint()` rejects unknown names with ValueError
+**Alternatives:** exactly the CLAUDE.md behaviour (compare and exit) with no check. **Reason:** a misspelled failpoint never fires, and a crash test using it would pass while testing nothing. The documented behaviour for the five known names is unchanged.

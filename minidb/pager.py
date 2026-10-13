@@ -28,6 +28,8 @@ import os
 import struct
 from pathlib import Path
 
+from minidb.failpoints import failpoint
+
 PAGE_SIZE = 4096
 MAGIC = b"MINIDB01"
 
@@ -258,14 +260,22 @@ class Pager:
         the OS push its own buffers to the disk, so flushed data survives a
         power cut, not just a process crash.
 
-        Not atomic: a crash part-way leaves some pages new and some old. The
-        WAL (later) is what makes that recoverable; until then, the
-        transaction layer must log pages before calling this.
+        Not atomic: a crash part-way leaves some pages new and some old. That
+        is safe only when the pages were logged to the WAL and fsynced first,
+        which is what wal.commit() does before calling this; recovery then
+        rewrites them. Calling flush() directly bypasses that protection.
+
+        The ``mid_db_write`` failpoint fires after the first page is handed to
+        the OS, so a crash there leaves exactly that state: one page new, the
+        rest old.
         """
         self._check_open()
-        for page_id in sorted(self._dirty):
+        for i, page_id in enumerate(sorted(self._dirty)):
             self._file.seek(page_id * PAGE_SIZE)
             self._file.write(self._cache[page_id])
+            if i == 0:
+                self._file.flush()  # push to the OS so the crash keeps it
+                failpoint("mid_db_write")
         self._file.flush()
         os.fsync(self._file.fileno())
         self._dirty.clear()

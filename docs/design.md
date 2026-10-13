@@ -265,36 +265,67 @@ that the checker detects each case.
 
 TODO: explain in your own words why this ordering matters.
 
-### 6.2 Log record format, proposed
+### 6.2 Log record format (as built)
 
-| Field | Type | Meaning |
-|---|---|---|
-| lsn | u64 | log sequence number, increasing |
-| txn_id | u32 | transaction this record belongs to |
-| type | u8 | `PAGE_IMAGE`, `COMMIT` |
-| payload_len | u32 | length of payload |
-| payload | bytes | for `PAGE_IMAGE`: page id (u32) + 4096-byte after-image |
-| crc32 | u32 | checksum over all preceding fields of the record |
+Code: `minidb/wal.py`, `minidb/failpoints.py`. Tests: `tests/test_wal.py`.
 
-The CRC lets recovery detect a **torn** (partially written) record at the end of the log and ignore it.
+| Field | Type | Size | Meaning |
+|---|---|---|---|
+| lsn | u64 | 8 | log sequence number, starts at 1, +1 per record |
+| txn_id | u32 | 4 | transaction this record belongs to |
+| type | u8 | 1 | `PAGE_IMAGE` = 1, `COMMIT` = 2 (0 unused, so zero-filled space never parses) |
+| payload_len | u32 | 4 | 4100 for `PAGE_IMAGE`, 0 for `COMMIT` |
+| payload | bytes | | for `PAGE_IMAGE`: page id (u32) + 4096-byte after-image |
+| crc32 | u32 | 4 | `zlib.crc32` over all preceding bytes of the record |
 
-### 6.3 Commit protocol
+A `PAGE_IMAGE` record is 4121 bytes, a `COMMIT` record 21 bytes.
 
-1. Append a `PAGE_IMAGE` record for every dirty page.
+**Reading.** `WAL.records()` yields records from the start of the file and stops at the first record that is
+incomplete, has an unknown type, has a payload length other than the one for its type, or fails its CRC.
+Records after that point are ignored even if intact, because after a damaged record there is no reliable way to
+know where the next one starts. Checking the length against the type *before* reading the payload means a
+corrupt length can never make the reader allocate gigabytes.
+
+**Opening.** `WAL(path)` scans the log and cuts the file back to the end of the last valid record. Without this,
+records appended after a torn tail would sit behind garbage and never be read. LSNs continue after the last valid
+record; a new process opening an empty log starts again at 1.
+
+**Appending.** `append_page_image` / `append_commit` hand the bytes to the OS immediately (Python buffer flushed)
+but do **not** fsync; `fsync()` is a separate call so a commit pays for one fsync, not one per page.
+`committed_page_images(records)` returns the last committed image of each page; it is a function that only
+reads records, used by tests and to explain redo.
+
+### 6.3 Commit protocol (`wal.commit(pager, wal, txn_id)`)
+
+1. Append a `PAGE_IMAGE` record for every dirty page (`pager.dirty_page_ids`, which includes page 0 when the
+   header changed).
 2. Append a `COMMIT` record.
 3. `fsync` the WAL. **The transaction is now durable.**
-4. Write the dirty pages to the database file.
-5. `fsync` the database file.
-6. Truncate the WAL.
+4. Write the dirty pages to the database file (`pager.flush()`).
+5. `fsync` the database file (also inside `pager.flush()`).
+6. Truncate the WAL. The truncate is **not** fsynced: if a crash undoes it, recovery just redoes pages that are
+   already in the database, which is harmless.
 
-### 6.4 Recovery algorithm (runs on every open)
+If there are no dirty pages, `commit()` does nothing at all (no records, no fsync). `pager.flush()` can still be
+called directly, which bypasses the WAL; only `commit()` should call it.
+
+### 6.4 Recovery algorithm (`wal.recover(db_path, wal_path)`, run by `open_with_recovery`)
 
 1. Read the WAL from the start, validating each record's CRC; stop at the first invalid or incomplete record.
 2. Collect the set of transactions that have a `COMMIT` record.
 3. For each committed transaction, in LSN order, write its page images into the database file.
 4. `fsync` the database file, then truncate the WAL.
 
+Recovery writes the `.db` file directly, **not** through the Pager. After a crash in the middle of a database
+write, page 0 may be stale, or the file may be shorter than the header says, and the Pager might reject or misread
+it. Recovery creates the `.db` file if it does not exist (crash during the very first commit). With no WAL file,
+or nothing committed, it writes nothing to the database. It returns the number of page images written.
+
+`open_with_recovery(db_path)` is the safe way to open a database: it runs `recover()` and then opens the
+`Pager` and the `WAL` (`minidb.db` → `minidb.wal`, via `wal_path_for`). Opening a `Pager` directly skips recovery.
+
 Recovery is **idempotent**: running it twice gives the same result, so a crash during recovery is safe.
+(Each image is a whole page, so writing it again changes nothing.)
 
 ### 6.5 Crash scenarios
 
@@ -306,11 +337,38 @@ Recovery is **idempotent**: running it twice gives the same result, so a crash d
 | 4 | In the middle of writing db pages | `mid_db_write` | Some db pages new, some old (torn) | Redo overwrites all pages, consistent |
 | 5 | After db fsync, before WAL truncate | `after_db_fsync` | db up to date, WAL still present | Redo is repeated harmlessly |
 
+**Where each failpoint sits in the code.** `failpoint(name)` calls `os._exit(1)` if `MINIDB_FAILPOINT == name`
+(no `finally`, no buffer flushing, like `kill -9`). Unknown names raise `ValueError`, so a typo cannot create a
+failpoint that silently never fires.
+- `before_wal_write`: `commit()`, after the no-dirty-pages check, before the first append.
+- `mid_wal_write`: inside every `WAL` append, between the first and second half of the record. The first
+  append of a commit therefore dies with **half a record** in the file (a real torn record).
+- `after_wal_fsync`: `commit()`, right after `wal.fsync()`.
+- `mid_db_write`: inside `pager.flush()`, after the first dirty page (page id order, so usually page 0) has been
+  handed to the OS.
+- `after_db_fsync`: `commit()`, right after `pager.flush()`, before `wal.truncate()`.
+
+`test_crash_at_each_failpoint_matches_crash_table` kills a real child process at each point and checks both the
+"State on disk" and the "Result after recovery" columns.
+
 TODO: for each scenario, explain in a sentence *why* the outcome is correct.
 
 ### 6.6 Why `fsync`?
 
 TODO: what does the OS do with a `write()` call, what is the page cache, and what can be lost on power failure without `fsync`? Mention the cost, which you will measure in the benchmarks.
+
+### 6.7 Limitations (as built)
+
+- **Process-kill crash tests cannot detect a missing `fsync`.** `os._exit` kills the process, but data already
+  handed to the OS survives in its page cache. The tests check that the `fsync` calls happen in the right
+  order (`test_commit_steps_happen_in_documented_order`), not that the data actually reached the disk. Only a
+  real power cut (or a VM/filesystem that drops unsynced writes) would show that.
+- `pager.flush()` is public and bypasses the WAL; nothing stops a caller from using it instead of `commit()`.
+- Opening a `Pager` directly skips recovery; only `open_with_recovery` is safe.
+- A corrupt record in the *middle* of the log (e.g. a disk error) makes recovery ignore every later
+  transaction, including committed ones. A torn tail after a crash is the only damage the design expects.
+- The whole transaction's page images are held in the WAL and in memory; there is no checkpointing.
+- Recovery's own writes to the `.db` file are not protected against a disk that lies about `fsync`.
 
 ---
 
