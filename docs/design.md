@@ -488,7 +488,7 @@ operation builds a fresh `BTree` from the catalog entry, so no object can keep a
 
 ## 8. SQL layer
 
-### 8.1 Supported grammar, proposed
+### 8.1 Supported grammar (as built)
 
 ```
 statement  := create | insert | select | delete | "BEGIN" | "COMMIT" | "ROLLBACK"
@@ -503,7 +503,41 @@ op         := "=" | "!=" | "<" | "<=" | ">" | ">="
 literal    := integer | 'string'
 ```
 
-Exactly one column per table must be `INT PRIMARY KEY`.
+Exactly one column per table must be `INT PRIMARY KEY`. (Checked by the catalog, not the parser: the parser
+checks syntax only.)
+
+Code: `minidb/sql/tokenizer.py`, `minidb/sql/parser.py`. Tests: `tests/test_sql.py`.
+
+**Lexical rules** (where the grammar is silent):
+- Keywords (`BEGIN COMMIT CREATE DELETE FROM INSERT INT INTO KEY PRIMARY ROLLBACK SELECT TABLE TEXT VALUES WHERE`)
+  are case-insensitive and reserved: they cannot be used as table or column names. Identifiers
+  (`[A-Za-z_][A-Za-z0-9_]*`) keep their case.
+- An integer is digits with an optional `-` directly in front (`-5`; `- 5` is an error). The grammar has no
+  subtraction, so the tokenizer can read the sign as part of the number. It must fit in i64.
+- Strings use single quotes; `''` inside a string is one quote (`'it''s'`). Strings may contain newlines.
+  Double quotes are an error with a hint.
+- `;` is not part of the grammar and is rejected; the REPL will use it to end a statement and strip it.
+- Anything after a complete statement is an error ("unexpected identifier 'AND' after the end of the
+  statement"), so unsupported syntax is never silently ignored.
+
+**AST** (frozen dataclasses in `parser.py`): `CreateTable(table, columns: tuple[ColumnDef])`,
+`ColumnDef(name, type, primary_key)`, `Insert(table, values)`, `Select(table, columns | None for *, where)`,
+`Delete(table, where)`, `Condition(column, op, value)`, `Begin()`, `Commit()`, `Rollback()`. `ColumnDef` is
+separate from the catalog's `Column` so the parser does not depend on the storage layers.
+
+**Errors.** `SQLSyntaxError` (subclass of Python's `SyntaxError`) with the message "expected X, found Y at
+position N", followed by the line and a caret. N is a 1-based character position; for multi-line input it
+reports "line L, column C". The standard `SyntaxError` fields (`msg`, `lineno`, `offset`, `end_offset`, `text`)
+are set so that an uncaught error also prints with a correct single caret.
+
+```
+expected FROM, found identifier 'FORM' at position 10
+  SELECT * FORM t
+           ^
+```
+
+TODO: explain in your own words how recursive descent maps grammar rules to functions, and why one token of
+lookahead is enough for this grammar.
 
 ### 8.2 Execution strategy
 

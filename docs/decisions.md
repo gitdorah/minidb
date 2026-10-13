@@ -97,3 +97,12 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-13: Txn ids are a per-process counter starting at 1
 **Alternatives:** persist the next txn id in the header. **Reason:** txn ids only need to be unique within one WAL lifetime, and recovery empties the WAL on every open.
+
+## 2026-10-13: SQL lexical rules: reserved case-insensitive keywords, signed integer literals, `''` escapes, no `;`
+**Alternatives:** unary minus in the parser; allowing keywords as identifiers; accepting an optional trailing `;` in the parser. **Reason:** the grammar has no arithmetic, so reading `-5` as one token keeps the parser to the grammar exactly. Reserved keywords keep the parser to one token of lookahead. `;` is a statement terminator, which is the REPL's concern (it decides when input is complete); the parser handles exactly one statement. Identifiers keep their case because the catalog is case-sensitive.
+
+## 2026-10-13: `SQLSyntaxError` subclasses Python's `SyntaxError` and sets its standard fields
+**Alternatives:** an unrelated exception class. **Reason:** matches the requirement ("raise a SyntaxError") and `except SyntaxError` works. The standard fields must be filled consistently (`offset` is a 1-based column in Python's convention), otherwise Python's own traceback printing shows `<no detail available>` and a misplaced caret. Our own `position` attribute is the 1-based character position used in messages.
+
+## 2026-10-13: Parser checks syntax only; AST uses its own `ColumnDef`
+**Alternatives:** validate PRIMARY KEY rules in the parser; reuse `catalog.Column`. **Reason:** the catalog already enforces schema rules with messages that know the schema; doing it twice would let the two drift apart. A separate `ColumnDef` keeps `minidb/sql/parser.py` independent of storage modules.
