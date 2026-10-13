@@ -1,20 +1,26 @@
 # MiniDB Design Document
 
-> **How to use this file.** Sections 3 to 8 are pre-filled with a *proposed* design so you have something
-> concrete to build against. As you build, update each section to match what the code actually does.
-> Anything marked `TODO` is for you to fill in, in your own words. That is where your understanding
-> shows, and it is what you will be asked about in the viva.
+> **Status.** This document describes MiniDB as built, as of 2026-10-14. Where the code differs from the
+> original proposal, section 1.1 says how and why. Components that are planned but not yet built are marked
+> **(not built)**.
 
 - **Author:** Siddhesh K
 - **Course:** CECS202 Database Management Systems (Fast Learner Assignment)
 - **Date:** 14/10/26
-- **Repo:** TODO
+- **Repo:** local git repository (no remote configured yet)
 
 ---
 
 ## 1. Overview and goals
 
-**Problem statement.** TODO: one paragraph. Why build a database engine from scratch? What question are you trying to answer for yourself?
+**Problem statement.** Using a DBMS from the outside (writing SQL, declaring keys, wrapping work in transactions)
+hides almost all of the interesting machinery: how rows end up on disk, how a lookup finds one row among a
+million without reading them all, and why a committed transaction survives a crash that happens a millisecond
+later. MiniDB is a small disk-based engine written from scratch in pure Python to answer one question
+concretely: *what is the minimum machinery a database needs to store data in pages, find it through an index,
+and keep committed data correct across crashes, and what does each piece cost?* Every component is small enough
+to read in one sitting, is tested in isolation, and the crash guarantees are checked by actually killing the
+process.
 
 **Goals.**
 1. Understand how a DBMS stores data on disk and finds it quickly (pages, B+ Trees).
@@ -24,19 +30,97 @@
 
 **Non-goals.** Joins, concurrency, query optimization, network protocol, production readiness.
 
+**Current state.** Built and tested (343 tests): pager, B+ Tree, WAL with recovery, failpoints, catalog,
+transactions (`Database`), SQL tokenizer and parser, crash test harness, benchmarks. **Not built yet:** the SQL
+executor (`minidb/sql/executor.py`) and the REPL (`minidb/__main__.py`) are still empty modules, so SQL text can be
+parsed into an AST but not executed. Everything below the SQL layer is reachable through the `Database` Python API.
+
+### 1.1 Deviations from the original plan
+
+The original plan is the "Must have" list and "Key design decisions" in `CLAUDE.md` plus the *proposed* sections
+of this document. Every difference, with the reason (details in `decisions.md`):
+
+**Scope**
+
+| # | Plan | As built | Why |
+|---|---|---|---|
+| 1 | MVP includes a SQL executor and an interactive REPL | **Not built yet**: `executor.py` and `__main__.py` contain only docstrings | Work was done bottom-up, one module at a time; the executor and REPL are the remaining MVP items (section 11) |
+| 2 | Crash harness checks the consistency of the database after kills | The harness drives a bare B+ Tree whose root it keeps in the header's `catalog_root`; it does not go through `Database` or the catalog | The harness was written before the catalog existed; moving it onto `Database` is listed as future work |
+| 3 | Stretch goals (`UPDATE`, `EXPLAIN`, secondary indexes, checkpointing, MVCC) | None built | MVP not finished yet (rule: stretch only after the MVP) |
+
+**Structure and file layout**
+
+| # | Plan | As built | Why |
+|---|---|---|---|
+| 4 | `txn.py` holds begin/commit/rollback | `txn.py` holds a `Database` class: the object that opens the files, owns the catalog and runs every statement in a transaction | The repo layout has no `database.py`, and the transaction rules are most of what `Database` does |
+| 5 | Commit protocol and recovery in the transaction layer (an early proposal put recovery in `txn.py`) | `commit()` and `recover()` are functions in `wal.py`; `open_with_recovery()` is the only safe way to open a database | Recovery must write the `.db` file directly, because after a crash during a database write the header page may be stale and the Pager may refuse the file. Keeping both halves of the protocol together also avoids a pager <-> wal import cycle |
+| 6 | Repo layout lists one test file per module, no `test_catalog.py` | `tests/test_catalog.py` added | The catalog needed its own tests; folding them into `test_txn.py` would have mixed two modules |
+| 7 | `failpoints.failpoint(name)` exits when the env var matches | Same, plus: an unknown name raises `ValueError` | A misspelled failpoint would never fire and a crash test using it would pass while testing nothing |
+
+**Storage and B+ Tree**
+
+| # | Plan | As built | Why |
+|---|---|---|---|
+| 8 | Header page and node page layouts "proposed" | Implemented exactly as proposed (4.2, 4.3) | No change needed |
+| 9 | `MAX_ROW_BYTES`: number to be chosen | 256 bytes; this fixes `DEFAULT_ORDER = 16` | A full leaf of maximum-size rows must fit in one page (no overflow pages); 256 keeps 15 rows per leaf (4.3) |
+| 10 | Order / capacity unspecified | One `order` for leaves and internal nodes, meaning *max children*; at most `order - 1` keys | Simpler to explain; costs fan-out because internal nodes could hold 340 keys (5.2) |
+| 11 | Delete: "borrow/merge or lazy delete" | Full rebalancing: borrow, then merge, root collapse | Keeps occupancy a checkable invariant and the height logarithmic after deletes |
+| 12 | Separators | Not refreshed when the key they equal is deleted | Still correct under the separator rule; saves page writes |
+| 13 | Pager `close()` unspecified | `close()` never flushes; unflushed changes are discarded | Under no-steal only a commit may put pages in the file; a flushing `close()` would bypass the WAL |
+| 14 | Rollback "discards dirty pages" | Implemented as `Pager.discard_changes()`, which also restores the header fields (page count, catalog root, free list) from the last flush; `Pager.write_count` added | The header is cached in fields, so dropping dirty pages alone would leave the page count and free list wrong |
+| 15 | No rule for writing page 0 | `write_page(0, ...)` raises; header fields change only through the pager | A raw write would desynchronize the cached header fields |
+| 16 | — | A new database writes nothing until the first flush; a zero-length file is a new database | Keeps "only `flush()` writes the file" true without exception |
+
+**WAL and recovery**
+
+| # | Plan | As built | Why |
+|---|---|---|---|
+| 17 | Record format proposed | Implemented as proposed, plus: type codes `PAGE_IMAGE = 1`, `COMMIT = 2` (0 unused), and each type has exactly one legal `payload_len` | Zero-filled garbage can never parse; a corrupt length cannot trigger a huge read |
+| 18 | Recovery stops at the first invalid record | Same, and opening a WAL also *cuts off* the torn tail | Otherwise records appended after the garbage would never be read |
+| 19 | "Truncate the WAL" | Truncate is not fsynced | If the truncate is lost, recovery redoes pages that are already applied, which is harmless |
+| 20 | Every commit runs the protocol | A commit with no dirty pages does nothing | A read-only transaction has nothing to make durable |
+| 21 | Statement errors inside a transaction: unspecified | A statement that fails *before* writing any page leaves the transaction usable; one that fails *after* writing rolls the whole transaction back (`TransactionAbortedError`) | No per-statement undo log exists; `write_count` tells the two cases apart |
+| 22 | Txn ids unspecified | Per-process counter from 1, not persisted | Ids only need to be unique within one WAL lifetime, and the WAL is empty after recovery |
+
+**Catalog and SQL**
+
+| # | Plan | As built | Why |
+|---|---|---|---|
+| 23 | Catalog "stores schemas and root page ids" | The catalog is a B+ Tree keyed by table id; an in-memory dict maps names to schemas | B+ Tree keys are integers; reusing the tree avoids a new page format |
+| 24 | Row format: `struct` / length-prefixed text | INT = i64, TEXT = u16 length + UTF-8; the primary key is stored in the row as well as being the tree key; no NULLs | A row decodes on its own; costs 8 bytes of the 256 |
+| 25 | Grammar exactly as in 8.1 | Implemented exactly; lexical rules added where the grammar is silent: keywords reserved and case-insensitive, identifiers case-sensitive, `-5` is one integer token, `''` escapes a quote, `;` rejected | Keeps the parser to one token of lookahead; `;` is a REPL concern |
+| 26 | Syntax errors | `SQLSyntaxError`, a subclass of Python's `SyntaxError`, with position and caret | `except SyntaxError` works; Python's own traceback printing also shows a correct caret |
+
+**Benchmarks**
+
+| # | Plan | As built | Why |
+|---|---|---|---|
+| 27 | Benchmarks run SQL through the executor | Run through the `Database` Python API (no executor yet); the non-key lookup is `scan` + a Python filter | Executor not built; this is what the executor will do |
+| 28 | "Commit with fsync vs without" | MiniDB "without" patches `os.fsync` to a no-op inside the benchmark only | The engine should not have a switch that silently disables durability |
+
 ---
 
 ## 2. Mapping to the course syllabus
 
 | Syllabus module | Concept | Where it appears in MiniDB |
 |---|---|---|
-| Module 2 (SQL) | DDL, DML, SELECT with conditions | `sql/` (mini SQL subset) |
+| Module 2 (SQL) | DDL, DML, SELECT with conditions | `sql/tokenizer.py`, `sql/parser.py` (mini SQL subset; executor not built yet) |
 | Module 4 (Database Design) | Keys, schemas | `catalog.py`, primary key requirement |
 | Module 5 (Transactions) | Atomicity, durability, recovery | `wal.py`, `txn.py`, crash test |
-| Module 6 (Query Processing) | Index vs full scan, query plans | `executor.py`, `EXPLAIN`, benchmarks |
+| Module 6 (Query Processing) | Index vs full scan, query plans | benchmarks (experiment 1); planned `executor.py` and `EXPLAIN` (not built) |
 | **Beyond the syllabus** | Page layout, B+ Tree implementation, write-ahead logging, fsync semantics, crash injection | `pager.py`, `btree.py`, `wal.py`, `failpoints.py` |
 
-TODO: add one or two sentences on how each beyond-syllabus topic extends something taught in class.
+How each beyond-syllabus topic extends the course material:
+- **Page layout** turns "a table is stored in a file" into byte offsets: a fixed-size page, a header page, and
+  struct-packed node layouts. It explains why the unit of I/O is a page, not a row.
+- **B+ Tree implementation** goes from the lecture picture of an index to the split, borrow and merge cases a
+  real tree must handle, and to checking its invariants mechanically.
+- **Write-ahead logging** makes the textbook rule "log before data" concrete: the exact order of appends, fsyncs
+  and page writes, and a recovery procedure that only trusts a CRC-valid prefix of the log.
+- **fsync semantics** adds the OS layer the course treats as a given: `write()` only reaches the OS cache, and
+  durability depends on forcing it out.
+- **Crash injection** turns the recovery argument into an experiment: kill the process at each step of the
+  commit protocol and check the outcome against the expected one.
 
 ---
 
@@ -44,20 +128,37 @@ TODO: add one or two sentences on how each beyond-syllabus topic extends somethi
 
 ```
 SQL text
-   |  tokenizer -> parser -> AST
+   |  tokenizer -> parser -> AST            (built)
    v
-executor        chooses index lookup / range scan / full scan
+executor        index lookup / range scan / full scan    (NOT BUILT)
    |
-catalog + txn   schemas, root page ids, begin/commit/rollback
-   |
-btree           ordered index over page ids
-   |
-wal + pager     durability + 4KB page I/O
-   |
- .db file  +  .wal file
+Database (txn.py)   begin / commit / rollback, auto-commit, statement rules
+   |      \
+catalog    \       schemas, table id -> root page id (a B+ Tree)
+   |        \
+btree       |      ordered (i64 key -> row bytes) over page ids
+   |        |
+pager      wal     4 KB page cache + dirty set  |  log records, commit(), recover()
+   |        |
+ .db file  .wal file
 ```
 
-TODO: describe in your own words what each layer is responsible for and what it must *not* know about.
+What each layer does, and what it must *not* know:
+- **Tokenizer / parser** turn text into tokens and an AST, and report syntax errors with a position. They know the
+  grammar and nothing else: not whether a table exists, not the storage format.
+- **Executor (not built)** will turn an AST into calls on `Database`, choosing index lookup, range scan or full
+  scan from the shape of the `WHERE` clause. It should not know about pages or the WAL.
+- **Database (`txn.py`)** opens the files with recovery, owns the catalog, and wraps every statement in a
+  transaction (explicit or auto-commit). It knows *when* to commit or discard, but not *how* pages are logged
+  or laid out.
+- **Catalog** validates schemas, encodes rows, and keeps each table's root page id in its own B+ Tree. It knows
+  schemas and the row format, but not transactions: it just writes pages.
+- **B+ Tree** stores ordered (64-bit key -> bytes) pairs in nodes that are pages. It knows node layout and the
+  split/merge rules, but not what the bytes mean, not tables, not transactions.
+- **Pager** maps page ids to 4096-byte pages: cache, dirty set, allocation, free list, header. It knows nothing
+  about trees, rows or SQL, and only `flush()` touches the file.
+- **WAL** appends CRC-protected page images and COMMIT records, runs the commit protocol, and redoes committed
+  transactions on open. It treats pages as opaque 4096-byte blobs.
 
 ---
 
@@ -105,8 +206,49 @@ empty. Reused pages are zero-filled.
 - **Leaf cells:** `num_keys` x (`key i64` | `value_len u16` | `value bytes`), packed back to back.
 - **Internal cells:** `num_keys` x `key i64`, then `num_keys + 1` x `child page id u32`.
 - Keys are `i64`. Leaf values are serialized rows, at most `MAX_ROW_BYTES = 256` each (see `decisions.md`).
-  Larger rows raise `RowTooLargeError` (a `ValueError`). TODO: justify the number in your own words.
-- TODO: draw one leaf page and one internal page as byte diagrams with a small worked example.
+  Larger rows raise `RowTooLargeError` (a `ValueError`).
+
+**Why 256 bytes.** There are no overflow pages, so the worst case (a leaf full of maximum-size rows) must fit in
+one page, and with a single order for the whole tree, the maximum row size sets the fan-out of every node. A leaf
+cell costs `8 + 2 + row` bytes, so 256-byte rows allow 15 cells (`7 + 15 x 266 = 3997` bytes). 512 bytes would
+drop that to 7 per node and make the tree noticeably taller; 128 bytes would allow 29 but is tight for rows with a
+couple of TEXT columns. A typical demo row (an INT id, a name, an email) is well under 100 bytes, so 256 leaves
+room while keeping the fan-out reasonable.
+
+**Worked example: a leaf page** with two rows, key -1 -> `b""` and key 5 -> `b"ab"` (this is
+`test_leaf_page_layout`):
+
+```
+offset  bytes                         meaning
+0       00                            node_type = leaf
+1       02 00                         num_keys = 2
+3       00 00 00 00                   next_leaf = 0 (none)
+7       ff ff ff ff ff ff ff ff       key = -1   (i64, two's complement)
+15      00 00                         value_len = 0
+17      05 00 00 00 00 00 00 00       key = 5
+25      02 00                         value_len = 2
+27      61 62                         "ab"
+29      00 ... 00                     zero-filled up to byte 4095
+```
+
+**Worked example: an internal page.** Insert keys 10, 20, 30, 40 into an empty order-4 tree. The root leaf
+(page 1) overflows and splits: page 1 keeps [10, 20], the new leaf page 2 gets [30, 40], and a new root (page 3)
+is created with separator 30 (this is `test_internal_page_layout`):
+
+```
+page 3 (root)
+offset  bytes                         meaning
+0       01                            node_type = internal
+1       01 00                         num_keys = 1
+3       00 00 00 00                   next_leaf (unused in internal nodes)
+7       1e 00 00 00 00 00 00 00       key[0] = 30
+15      01 00 00 00                   child[0] = page 1   (keys < 30)
+19      02 00 00 00                   child[1] = page 2   (keys >= 30)
+23      00 ... 00                     zero-filled
+
+page 1 header: 00 | 02 00 | 02 00 00 00   -> leaf, 2 keys, next_leaf = page 2
+page 2 header: 00 | 02 00 | 00 00 00 00   -> leaf, 2 keys, next_leaf = 0
+```
 
 ### 4.4 Page cache and dirty set
 
@@ -121,19 +263,26 @@ empty. Reused pages are zero-filled.
 - `read_page` returns immutable `bytes` and `write_page` copies its input, so a page can only change through
   `write_page`, the one place that marks it dirty.
 - The cache is unbounded: nothing is ever evicted.
-
 - `discard_changes()` drops every dirty page from the cache and restores the header fields to their values at
   the last flush (or to a brand-new database if the file was never written). No file I/O: this is ROLLBACK
   (see 7.2). `write_count` counts page changes (never reset); comparing two readings tells whether anything
   changed in between.
 
-TODO: explain in your own words what "no-steal" means and why it makes rollback trivial.
+**What no-steal means, and why it makes rollback trivial.** "Steal" is the buffer-manager policy of letting a
+page modified by an *uncommitted* transaction be written to the database file (for example, to free memory).
+MiniDB forbids it: a modified page stays in memory until its transaction commits. So at any moment the database
+file contains only committed data, and an uncommitted transaction exists only as dirty pages in the cache. To
+roll back, there is nothing to undo on disk: drop the dirty pages and the next read fetches the old version from
+the file. That is why `discard_changes()` does no I/O, and why the WAL needs no undo records. The price is that
+a transaction's dirty pages must fit in memory.
 
 **Limitations (as built).**
-- `flush()` is not atomic. A crash part-way leaves some pages new and some old; the WAL is what will make
-  that recoverable. Until the WAL exists nothing protects against this.
+- `flush()` itself is not atomic: a crash part-way leaves some pages new and some old. It is safe only because
+  `wal.commit()` logs and fsyncs every page image first, so recovery can rewrite them (6.3, 6.4). A direct call
+  to `flush()` bypasses that protection.
 - Freeing a page twice, or freeing a page still in use, is not detected and corrupts the free list.
-- The cache is unbounded, so the whole working set (not just the dirty pages) stays in memory.
+- The cache is unbounded, so the whole working set (not just the dirty pages) stays in memory. At 1M rows the
+  benchmark process peaks at about 1 GB.
 - The file size is not compared with `num_pages` on open.
 
 ---
@@ -183,6 +332,9 @@ disk; the caller must pass the same order when reopening.
 `7 + 8n + 4(n+1)` bytes, which allows up to 340 keys, so the leaf limit decides the order. A node that briefly
 holds `order` keys just before splitting exists only in memory and is never written.
 
+**Measured shape.** 100,000 keys inserted in random order at the default order give a tree of height 5 with
+9,457 leaves holding 10.6 keys on average (10,384 pages in total). 1,000 keys give height 3.
+
 ### 5.3 Separator rule
 
 With separators `k0 < k1 < ...` and children `c0, c1, ...`: keys in `c0` are `< k0`, keys in `ci` are
@@ -227,11 +379,37 @@ therefore lives in the right child, and the descent picks child `bisect_right(ke
   A separator equal to a deleted key is **not** updated; the separator rule still holds because removing keys
   never pushes a key outside its bounds.
 
-  TODO: explain in your own words why borrow is tried before merge.
+  **Why borrow is tried before merge.** A borrow changes exactly three pages (the two siblings and the parent's
+  separator) and leaves the parent with the same number of keys, so the repair stops there. A merge removes a
+  key from the parent, which can make the parent underfull and cascade up to the root, and it frees a page.
+  Merging a node whose sibling is comfortably full would also leave a nearly full node that the next few inserts
+  split again. Borrowing first keeps the fix local and avoids that split/merge thrashing.
 
-TODO: include a worked example of a leaf split with order 4, as before/after ASCII diagrams.
+**Worked example: a leaf split with order 4** (at most 3 keys per node). Insert 10, 20, 30 into an empty tree,
+then 25:
 
-**Why a B+ Tree and not a binary tree or hash index?** TODO (disk pages, fan-out, tree height, range queries).
+```
+before inserting 25:              after inserting 25 (4 keys > 3, so split):
+
+  root (leaf, page 1)                         root (internal, page 3)
+  [10 | 20 | 30]                                    [ 25 ]
+                                                   /      \
+                                    page 1 (leaf)            page 2 (leaf)
+                                    [10 | 20]  --next_leaf-->  [25 | 30]
+```
+
+The overflowing leaf `[10, 20, 25, 30]` is cut at `len // 2 = 2`. The right half moves to a new page, the left
+leaf's `next_leaf` now points to it, and the right half's first key, 25, is *copied* into a new root: 25 stays in
+the leaf because leaves hold the values. Search for 25: `bisect_right([25], 25) = 1`, so it goes to page 2.
+
+**Why a B+ Tree and not a binary tree or hash index?** The unit of disk I/O is a 4 KB page, so the cost of a
+lookup is the number of pages it reads. A binary search tree has fan-out 2: 100,000 keys need about 17 levels,
+so about 17 page reads per lookup. A B+ Tree puts many keys in each page-sized node; even MiniDB's modest order
+of 16 gives height 5 for 100,000 keys (measured), and real engines with fan-out in the hundreds reach millions
+of rows in 3 or 4 levels. A hash index can find one key in about one page read, but it scatters keys, so it
+cannot answer `WHERE id BETWEEN 100 AND 199` or return rows in order without reading everything. A B+ Tree keeps
+all keys sorted and all rows in a linked leaf level, so a range scan is one descent plus a walk along the leaves
+(experiment 2: a 100-row range scan costs the same at 1k and 100k rows).
 
 ### 5.5 Invariants checked by `check_invariants()`
 
@@ -268,7 +446,13 @@ that the checker detects each case.
 
 > A change must be on durable storage in the log **before** it is applied to the database file.
 
-TODO: explain in your own words why this ordering matters.
+**Why this ordering matters.** Writing several pages to the database file is not atomic: a crash can stop it
+after any page, leaving a file that mixes old and new pages, which no code can repair on its own because the
+information about what the other pages should contain is gone. If the complete set of new pages, plus a COMMIT
+record, is already durable in the log before the first database write, then any crash during the database write
+is recoverable: recovery rewrites every page from the log. If the crash happens before the log is durable, the
+database file has not been touched yet (no-steal), so it still holds the last committed state. Reverse the order
+and there is a window in which the database is half-updated and nothing anywhere describes how to finish it.
 
 ### 6.2 Log record format (as built)
 
@@ -328,6 +512,7 @@ or nothing committed, it writes nothing to the database. It returns the number o
 
 `open_with_recovery(db_path)` is the safe way to open a database: it runs `recover()` and then opens the
 `Pager` and the `WAL` (`minidb.db` → `minidb.wal`, via `wal_path_for`). Opening a `Pager` directly skips recovery.
+`Database(path)` always opens through `open_with_recovery`.
 
 Recovery is **idempotent**: running it twice gives the same result, so a crash during recovery is safe.
 (Each image is a whole page, so writing it again changes nothing.)
@@ -356,7 +541,21 @@ failpoint that silently never fires.
 `test_crash_at_each_failpoint_matches_crash_table` kills a real child process at each point and checks both the
 "State on disk" and the "Result after recovery" columns.
 
-TODO: for each scenario, explain in a sentence *why* the outcome is correct.
+**Why each outcome is correct.**
+1. **`before_wal_write`:** nothing was logged and, by no-steal, nothing was written to the database, so the file
+   holds the previous committed state. `commit()` never returned, so nobody was told the transaction committed;
+   losing it is the correct outcome.
+2. **`mid_wal_write`:** the log ends in half a record. The reader stops at it, so this transaction has no COMMIT in
+   the valid prefix and its records are ignored. The database file was never touched, so it is still the old,
+   consistent state.
+3. **`after_wal_fsync`:** every page image and the COMMIT are durable, which is the moment the transaction became
+   committed. The database file is unchanged, and redo copies all the logged images into it, so the transaction
+   is applied in full.
+4. **`mid_db_write`:** the database file mixes new and old pages, and its header may disagree with its length. The
+   log holds a complete, committed image of *every* page the transaction changed, and redo overwrites all of them
+   with whole pages, so every half-applied page is replaced and the result is exactly the committed state.
+5. **`after_db_fsync`:** the database already contains the transaction, but the log was not truncated. Redo writes
+   page images identical to what is already there, which changes nothing (idempotent), and then truncates the log.
 
 ### 6.5.1 Crash test harness (`tests/crash/crash_test.py`)
 
@@ -370,8 +569,9 @@ the five failpoints and SIGKILL. After every crash the parent reopens the databa
 its key; (3) every batch ever reported COMMITTED, in any earlier run, is present; (4) for failpoint runs, the
 in-flight batch is lost or present exactly as the table above says, and the child really died at the failpoint.
 The same database carries over between runs. It stops at the first violating run, keeps the database, and exits 1.
-Until the catalog exists the child stores the tree root in the header's `catalog_root` and uses the batch id as
-the txn id. Tree order is 4, so every transaction splits nodes and dirties several pages.
+The harness does not use `Database` or the catalog: the child keeps a bare B+ Tree (order 4, so every transaction
+splits nodes and dirties several pages), stores its root in the header's `catalog_root`, calls `wal.commit()`
+directly, and uses the batch id as the txn id.
 
 Result of `--runs 200` (2026-10-13): 0 violations; 29,292 reported commits; 96 in-flight batches lost and 104
 recovered, matching the table; 293,960 rows at the end.
@@ -385,10 +585,27 @@ run 18, but only by a SIGKILL run (check 1 and 3), never by `mid_wal_write`.
   image complete, COMMIT torn". Only SIGKILL runs hit that state, and only by chance. (The unit test
   `test_truncated_at_every_byte_of_last_record` does cover it deterministically.)
 - Like all process-kill tests it cannot detect a missing `fsync` (see 6.7).
+- It does not exercise the catalog or `Database`.
 
 ### 6.6 Why `fsync`?
 
-TODO: what does the OS do with a `write()` call, what is the page cache, and what can be lost on power failure without `fsync`? Mention the cost, which you will measure in the benchmarks.
+A `write()` system call does not put data on the disk. It copies the bytes into the operating system's **page
+cache** (kernel memory) and returns; the kernel writes dirty cache pages to the device later, typically within
+seconds, in whatever order suits it. If the process crashes, nothing is lost: the data is in the kernel, which
+keeps running. If the **machine** loses power, every write still sitting in the page cache is gone, and the ones
+that did reach the disk may have arrived out of order, so "the log was written before the database" is no
+longer true on the disk itself. `fsync(fd)` blocks until the kernel has sent that file's data (and metadata such
+as its length) to the storage device, which is what makes "the WAL is durable" (step 3 of 6.3) a real statement.
+
+On macOS, `os.fsync` hands the data to the drive but does not force the drive's own write cache to stable
+media; that takes `fcntl(F_FULLFSYNC)`. MiniDB uses `os.fsync`, as does SQLite by default on macOS
+(`PRAGMA fullfsync=OFF`), so MiniDB is durable against OS crashes and power loss only as far as the drive honours
+the flush.
+
+**Cost (experiment 4).** A single-row commit takes 0.087 ms with fsync and 0.039 ms with fsync replaced by a no-op,
+so on this machine fsync is a little over half the cost of a commit. A MiniDB commit fsyncs twice (the WAL, then
+the database file). On hardware where fsync waits for the media, each fsync typically takes milliseconds, and it
+would dominate everything else.
 
 ### 6.7 Limitations (as built)
 
@@ -397,10 +614,13 @@ TODO: what does the OS do with a `write()` call, what is the page cache, and wha
   order (`test_commit_steps_happen_in_documented_order`), not that the data actually reached the disk. Only a
   real power cut (or a VM/filesystem that drops unsynced writes) would show that.
 - `pager.flush()` is public and bypasses the WAL; nothing stops a caller from using it instead of `commit()`.
-- Opening a `Pager` directly skips recovery; only `open_with_recovery` is safe.
+- Opening a `Pager` directly skips recovery; only `open_with_recovery` (and therefore `Database`) is safe.
 - A corrupt record in the *middle* of the log (e.g. a disk error) makes recovery ignore every later
   transaction, including committed ones. A torn tail after a crash is the only damage the design expects.
-- The whole transaction's page images are held in the WAL and in memory; there is no checkpointing.
+- Every commit writes its pages to the database file and truncates the WAL, so the WAL never holds more than one
+  transaction (plus possibly a torn tail). This is simple, but each commit pays two fsyncs and writes every
+  changed page twice; there is no deferred checkpoint as in SQLite's WAL mode.
+- Page images are whole 4 KB pages: changing one row logs 4121+ bytes per changed page.
 - Recovery's own writes to the `.db` file are not protected against a disk that lies about `fsync`.
 
 ---
@@ -409,9 +629,11 @@ TODO: what does the OS do with a `write()` call, what is the page cache, and wha
 
 Code: `minidb/catalog.py`, `minidb/txn.py`. Tests: `tests/test_catalog.py`, `tests/test_txn.py`.
 
-- `BEGIN` starts a transaction; `COMMIT` runs the protocol in 6.3; `ROLLBACK` discards the dirty pages.
-- Statements outside an explicit transaction run in **auto-commit** mode (one statement = one transaction).
-- Single writer: no locking is needed.
+- `begin()` starts a transaction; `commit()` runs the protocol in 6.3; `rollback()` discards the dirty pages.
+  (There is no SQL `BEGIN`/`COMMIT`/`ROLLBACK` execution yet: the parser produces those AST nodes, but the
+  executor that would call these methods is not built.)
+- Operations outside an explicit transaction run in **auto-commit** mode (one statement = one transaction).
+- Single writer: no locking is needed, or done.
 
 ### 7.1 Catalog (as built)
 
@@ -462,27 +684,28 @@ operation builds a fresh `BTree` from the catalog entry, so no object can keep a
   before the first write. If the count changed, only part of the statement happened and it cannot be undone on
   its own, so the whole transaction is rolled back and `TransactionAbortedError` is raised (original error as
   `__cause__`).
-- **Misuse:** `BEGIN` inside a transaction (no nesting), or `COMMIT`/`ROLLBACK` without one, raises
+- **Misuse:** `begin()` inside a transaction (no nesting), or `commit()`/`rollback()` without one, raises
   `TransactionError` and changes nothing.
 - **Reads** (`get`, `scan`) need no transaction and see the open transaction's own uncommitted writes.
 - **`close()`** with an open transaction discards it.
 
 | ACID property | How MiniDB provides it |
 |---|---|
-| Atomicity | TODO |
-| Consistency | TODO (primary key uniqueness; what is *not* enforced) |
-| Isolation | TODO (trivially provided by the single writer; say so honestly) |
-| Durability | TODO |
+| Atomicity | All of a transaction's changes are dirty pages in memory until commit (no-steal). Rollback, a failed auto-commit statement, or closing without committing drops them, with nothing to undo on disk. A crash before the COMMIT record is durable leaves the database untouched; a crash after it is finished by redo, which rewrites *every* page of the transaction. A table's root change, its catalog entry and the header are part of the same transaction. |
+| Consistency | Enforced: primary key uniqueness (the B+ Tree rejects duplicate keys), exactly one `INT PRIMARY KEY` per table, column count and types of every row (INT/TEXT only, bool rejected, i64 range), the 256-byte row limit, and the B+ Tree's structural invariants (tested, not checked at runtime). **Not** enforced, because the features do not exist: `NOT NULL`/`NULL` (there are no NULLs), `UNIQUE` on non-key columns, foreign keys, `CHECK` constraints, triggers. |
+| Isolation | Provided trivially, not by any mechanism: one `Database` object runs one transaction at a time in a single thread, so transactions are serial. There are no locks. Two `Database` objects (or two processes) opening the same file are **not** isolated or even safe: nothing prevents it, and they would overwrite each other's pages and WAL. |
+| Durability | `commit()` returns only after the WAL (with every page image and the COMMIT record) has been fsynced, and then after the database file has been written and fsynced. On every open, recovery redoes any committed transaction found in the WAL. Checked by the crash tests (200-run harness, per-failpoint tests). Limited by what `os.fsync` guarantees (6.6). |
 
-**Limitations.** A transaction must fit in memory (no-steal). No concurrency. TODO: add more as you discover them.
-- (as built) No statement-level rollback: a statement that fails after changing pages aborts the whole
-  transaction.
-- (as built) If `commit()` itself raises (e.g. an I/O error), the in-memory state is discarded; whatever reached
-  the WAL is recovered on the next open. The `Database` object should be closed and reopened.
-- (as built) No NULLs, no `UPDATE` yet (delete + insert), names are case-sensitive, schemas are limited by the
-  256-byte catalog entry.
-- (as built) The crash harness (6.5.1) still stores its own tree root in `catalog_root` directly instead of
-  using `Database`; it should be moved onto `Database` so it also covers the catalog.
+**Limitations.**
+- A transaction must fit in memory (no-steal): every dirty page stays in the cache until commit.
+- No concurrency, and no file locking: opening the same database twice at once can corrupt it.
+- No statement-level rollback: a statement that fails after changing pages aborts the whole transaction.
+- If `commit()` itself raises (e.g. an I/O error), the in-memory state is discarded; whatever reached the WAL is
+  recovered on the next open. The `Database` object should be closed and reopened.
+- No NULLs, no `UPDATE` (delete + insert), names are case-sensitive, schemas are limited by the 256-byte catalog
+  entry.
+- The crash harness (6.5.1) does not go through `Database`, so crash safety of the catalog and of root changes is
+  tested by unit tests (`tests/test_txn.py`) but not by the kill-the-process harness.
 
 ---
 
@@ -516,7 +739,8 @@ Code: `minidb/sql/tokenizer.py`, `minidb/sql/parser.py`. Tests: `tests/test_sql.
   subtraction, so the tokenizer can read the sign as part of the number. It must fit in i64.
 - Strings use single quotes; `''` inside a string is one quote (`'it''s'`). Strings may contain newlines.
   Double quotes are an error with a hint.
-- `;` is not part of the grammar and is rejected; the REPL will use it to end a statement and strip it.
+- `;` is not part of the grammar and is rejected. The planned REPL (not built) is meant to use it to end a
+  statement and strip it before parsing.
 - Anything after a complete statement is an error ("unexpected identifier 'AND' after the end of the
   statement"), so unsupported syntax is never silently ignored.
 
@@ -536,10 +760,24 @@ expected FROM, found identifier 'FORM' at position 10
            ^
 ```
 
-TODO: explain in your own words how recursive descent maps grammar rules to functions, and why one token of
-lookahead is enough for this grammar.
+**How recursive descent maps the grammar to code.** Each grammar rule is one method, and the method's body
+follows the rule from left to right: a quoted terminal becomes `expect_keyword(...)` or `expect_symbol(...)`, a
+non-terminal becomes a call to that rule's method, `[ ... ]` becomes an `if` on the next token, and `{ ... }`
+becomes a `while` loop. For example `coldef := ident type [ "PRIMARY" "KEY" ]` is `parse_coldef`: read an
+identifier, call `parse_type`, and if the next token is `PRIMARY`, consume it and expect `KEY`. Nesting of
+rules becomes nesting of calls, so the Python call stack mirrors the parse tree, and every method returns the AST
+node for its rule.
 
-### 8.2 Execution strategy
+**Why one token of lookahead is enough.** Every decision the parser makes can be settled by looking only at the
+next token: the first keyword picks the statement (`CREATE`, `INSERT`, `SELECT`, ...); `*` versus an identifier
+picks the select list; an optional part starts with a token that cannot appear in its place otherwise
+(`PRIMARY`, `WHERE`); and a list continues exactly when the next token is `,`. No rule has two alternatives that
+begin with the same token, so the parser never needs to backtrack or peek further. Reserving keywords helps:
+because `WHERE` can never be an identifier, `FROM t WHERE ...` cannot be ambiguous.
+
+### 8.2 Execution strategy (planned, not built)
+
+`minidb/sql/executor.py` is still an empty module. The plan, unchanged from the proposal:
 
 | WHERE clause | Plan |
 |---|---|
@@ -548,7 +786,15 @@ lookahead is enough for this grammar.
 | `pk <, <=, >, >= value` | index range scan |
 | anything else (non-key column, `!=`) | full scan with filter |
 
-TODO: explain in your own words how this is a (very small) version of query optimization.
+**Why this is a (very small) query optimizer.** A query optimizer chooses, for one query, which of several
+equivalent ways of computing the answer is cheapest. Here every query has at most two candidate plans (use the
+primary-key B+ Tree, or read the whole table and filter), and the choice is made by a single rule on the shape of
+the `WHERE` clause instead of by estimating costs: if the condition constrains the primary key with `=`, `<`,
+`<=`, `>` or `>=`, the index can find the matching rows directly, otherwise every row has to be checked. `!=` on
+the primary key goes to the full scan because it matches almost every row, so the index saves nothing. A real
+optimizer does the same thing at a much larger scale: it enumerates many plans (index choices, join orders, join
+algorithms) and picks one using cost estimates built from statistics about the data. Experiment 1 shows what is
+at stake even in this tiny version: at 100,000 rows the index plan is about 8,400 times faster.
 
 ---
 
@@ -556,7 +802,25 @@ TODO: explain in your own words how this is a (very small) version of query opti
 
 ### 9.1 Methodology
 
-TODO: machine, Python version, row counts, number of repetitions, how timing was done, cache warm or cold.
+Code: `benchmarks/run.py` (`python benchmarks/run.py`, ~15 s; `--include-1m` adds N = 1M, ~1 min and ~1 GB RAM).
+Outputs: `benchmarks/out/results.csv` (one row per measurement: median, min, max, repeats, operations per repeat),
+one PNG per experiment, and `benchmarks/out/environment.txt`. `benchmarks/out/` is in `.gitignore`; the charts
+below are copies in `docs/img/` from the run of 2026-10-13.
+
+- **Machine (run of 2026-10-13):** macOS 27.0.1 on Apple silicon (arm64), CPython 3.13.3, SQLite 3.49.1.
+- **Data:** table `users(id INT PRIMARY KEY, name TEXT, age INT)`, rows `(k, "user%08d" % k, k*7 % 90)`, loaded in
+  random key order. N = 1k, 10k, 100k. Fixed seed (`SEED = 20261013`) for row order, lookup keys and range starts.
+- **Repetitions:** every measurement runs 5 times (`--repeats`); the **median** is reported, min and max are in
+  the CSV. A measurement is a batch of operations (1000 PK lookups, 300 range scans, 5-100 full-scan lookups
+  depending on N, or 2000 inserts); per-operation figures are batch time / batch size.
+- **Timing:** `time.perf_counter` around the batch only; setup is excluded; the garbage collector is disabled
+  during timed sections (as `timeit` does). Results are spot-checked for correctness before timing.
+- **Cache: warm.** Reads run in the same process right after loading, so MiniDB's page cache (it never evicts)
+  and SQLite's cache hold the data. This measures the CPU cost of each access path, not disk reads.
+- **Inserts** go into a fresh, empty database file on every repeat.
+- **fsync on macOS:** `os.fsync` does not force the drive's write cache (`F_FULLFSYNC` does). SQLite's default on
+  macOS (`PRAGMA fullfsync=OFF`) behaves the same, so the comparison is fair, but all fsync costs here are lower
+  bounds for true power-loss durability.
 
 ### 9.2 Experiments
 
@@ -568,48 +832,221 @@ TODO: machine, Python version, row counts, number of repetitions, how timing was
 | 4 | Commit with `fsync` vs without | What fsync costs |
 | 5 | Same workloads on SQLite (baseline) | Where a real engine is, and why |
 
+**How each experiment is run (as built).**
+- **1:** PK lookup = `Database.get` (one B+ Tree descent). Non-key lookup = `Database.scan` of the whole table +
+  a Python filter on `name`, which is what the planned executor will do for a non-key `WHERE`. SQLite:
+  `WHERE id = ?` vs `WHERE name = ?` (no index on `name`).
+- **2:** `scan(low, low + 99)`, which always returns 100 rows; SQLite `WHERE id BETWEEN ? AND ? ORDER BY id`.
+- **3:** 2000 rows inserted with 1, 10, 100 or 1000 rows per commit. Batch size 1 is auto-commit.
+- **4:** taken from experiment 3 at batch size 1: time per commit. "fsync off" for MiniDB replaces `os.fsync` with
+  a no-op during the measurement (a benchmark-only patch; the engine has no switch); for SQLite it is
+  `PRAGMA synchronous=OFF` (vs `FULL`).
+- **5:** SQLite in WAL mode. `id INTEGER PRIMARY KEY` makes `id` the key of SQLite's table B-tree (the rowid), so the
+  primary key is indexed the same way as in MiniDB. Inserts use one `execute()` per row, not `executemany()`, to
+  match MiniDB's one call per row.
+- **One structural difference to keep in mind:** a MiniDB commit fsyncs the WAL, writes and fsyncs the database
+  file, and truncates the WAL every time. SQLite in WAL mode fsyncs only the WAL at commit and copies pages into
+  the database file later, in a checkpoint.
+
 ### 9.3 Results
 
-TODO: insert charts from `benchmarks/out/` and write 2 to 3 sentences of interpretation per chart.
+Medians from the default run (N = 100k for the read experiments):
+
+| Measurement | MiniDB | SQLite | SQLite faster by |
+|---|---|---|---|
+| PK lookup | 6.79 µs | 1.73 µs | 3.9x |
+| Non-key lookup (full scan) | 57.1 ms | 2.24 ms | 25.5x |
+| 100-row range scan | 65.8 µs | 25.7 µs | 2.6x |
+| Inserts, commit every row (fsync on) | 11.6k rows/s | 31.1k rows/s | 2.7x |
+| Inserts, 1000 rows per commit (fsync on) | 107k rows/s | 1.4M rows/s | 13.1x |
+| Commit latency (fsync on) | 0.087 ms | 0.032 ms | 2.7x |
+| Commit latency (fsync off) | 0.039 ms | 0.0067 ms | 5.8x |
+
+In MiniDB at N = 100k the index is about 8,400x faster than a full scan (about 74,000x at N = 1M in a separate
+`--include-1m` run, 3 repeats). Batching 1000 rows per commit gives about 9x the insert throughput of committing
+every row. Exact numbers vary by a few percent between runs.
+
+**Experiment 1: point lookup.**
+
+![Point lookup: index vs full scan](img/exp1_point_lookup.png)
+
+The full-scan line rises by about 10x for every 10x more rows (MiniDB: 0.56 ms at 1k, 5.6 ms at 10k, 57 ms at
+100k), which is what reading every row means. The primary-key line is almost flat (4.5 µs, 5.6 µs, 6.8 µs)
+because a lookup reads one page per level and the tree only grows from 3 to 5 levels over that range, so the gap
+between the two plans widens from about 120x to 8,400x. SQLite shows the same shape, only lower: its index
+lookups are about 4x faster and its scans about 25x faster, which is the cost of running MiniDB's decoding in
+Python instead of C.
+
+**Experiment 2: range scan.**
+
+![Range scan returning 100 rows](img/exp2_range_scan.png)
+
+A 100-row range scan costs about 65 µs in MiniDB whether the table has 1,000 or 100,000 rows. The cost is one
+descent plus reading the roughly 10 leaves that hold those 100 rows (leaves average about 10.6 keys), and
+neither depends on the table size; this is exactly what linking the leaves buys. SQLite is about 2.5x faster,
+the smallest gap of all the experiments, because most of the time is spent copying out rows, which both engines
+must do.
+
+**Experiment 3: insert throughput.**
+
+![Insert throughput vs commit batch size](img/exp3_insert_throughput.png)
+
+Committing every row is the slowest way to insert: MiniDB manages 11.6k rows/s at batch size 1 and 107k rows/s
+at 1000 rows per commit, about 9x more, because the fixed cost of a commit (logging, two fsyncs, writing pages,
+truncating the WAL) is paid once per batch instead of once per row. As the batch grows, the "fsync on" and
+"fsync off" lines converge (107k vs 111k rows/s at batch 1000), showing that durability is a per-commit cost,
+not a per-row cost. SQLite gains much more from batching (31k to 1.4M rows/s), because once commits are rare its
+per-row work in C is far cheaper than MiniDB's per-row work in Python.
+
+**Experiment 4: commit latency.**
+
+![Cost of one commit, with and without fsync](img/exp4_commit_latency.png)
+
+fsync makes a single-row MiniDB commit about 2.2x slower (0.087 ms vs 0.039 ms), and SQLite's about 4.8x
+(0.032 ms vs 0.0067 ms). With fsync on, SQLite's commit is 2.7x cheaper than MiniDB's; the structural
+difference above (one fsync per commit, and no immediate copy into the database file) is a large part of that.
+Because macOS `os.fsync` does not flush the drive's own cache, all these fsync costs are lower bounds; on
+hardware or settings that force data to stable media, fsync would cost milliseconds and dominate.
 
 ---
 
 ## 10. Comparison with a real DBMS
 
-| Feature | MiniDB | SQLite / PostgreSQL |
-|---|---|---|
-| Recovery model | no-steal, redo-only, page-image WAL | TODO |
-| Concurrency | single writer | TODO |
-| Row storage | fixed max row size | TODO |
-| Index types | B+ Tree on primary key only | TODO |
-| Query planning | index or scan | TODO |
+| Feature | MiniDB | SQLite | PostgreSQL |
+|---|---|---|---|
+| Recovery model | No-steal, redo-only WAL of full 4 KB page images; every commit also writes the pages to the database file and truncates the WAL | Two modes. Rollback journal: the *original* pages are copied to a journal before the database file is changed, and a crash is undone from the journal. WAL mode: changed pages are appended to the WAL, commit fsyncs the WAL, and pages are copied into the database later by a checkpoint | Steal/no-force buffer manager with a WAL of mostly physiological (per-tuple) records, plus a full-page image the first time a page is changed after each checkpoint (to repair torn pages). Recovery redoes from the last checkpoint; there is no undo pass because MVCC leaves old row versions in place |
+| Concurrency | Single writer, single process, no locking | Many readers, one writer at a time (database-level write lock); in WAL mode readers and the writer do not block each other | Many concurrent readers and writers; MVCC snapshots, row-level locks, several isolation levels up to serializable |
+| Row storage | One row per B+ Tree leaf cell, at most 256 bytes; larger rows are rejected | Variable-length records inside B-tree cells; large records spill into overflow pages | Variable-length tuples in heap pages (8 KB by default); large values are compressed and/or moved out of line (TOAST) |
+| Index types | One B+ Tree per table, on the INT primary key only (the table is stored in it) | Table B-tree on the rowid (or `WITHOUT ROWID` tables), plus any number of secondary B-tree indexes, including partial and expression indexes; R-tree and full-text through extensions | B-tree (default), hash, GiST, SP-GiST, GIN and BRIN; secondary indexes over the heap, partial and expression indexes |
+| Query planning | Planned (not built): one rule, "use the primary-key index if the `WHERE` allows it, else scan" | Cost-based planner that chooses indexes and join order, using statistics from `ANALYZE` when available; `EXPLAIN QUERY PLAN` | Cost-based optimizer using table statistics, choosing among scan types and join algorithms (nested loop, hash, merge); `EXPLAIN` / `EXPLAIN ANALYZE` |
+| Page size | Fixed 4096 bytes | 4096 by default, configurable from 512 to 65536 | 8 KB by default (compile-time setting) |
 
 ---
 
 ## 11. Limitations and future work
 
-TODO: be specific and honest. Examples to consider: memory-bound transactions, no overflow pages, no secondary indexes, no concurrency, lazy delete (if applicable), Python performance.
+**Limitations** (each is detailed in its section; listed here together):
+- **Missing MVP pieces:** there is no SQL executor and no REPL, so SQL statements can be parsed but not run, and
+  `EXPLAIN` does not exist. The engine is usable only through the `Database` Python API.
+- **Transactions must fit in memory** (no-steal), and the page cache never evicts anything, so even read-only
+  workloads keep every page they touched in memory (about 1 GB for a 1M-row table).
+- **No concurrency and no file locking:** one `Database` object at a time per file; opening the same file twice
+  can corrupt it.
+- **Rows are limited to 256 bytes** and there are no overflow pages; schemas are limited by the same 256 bytes.
+- **Only the primary key is indexed:** any `WHERE` on another column will be a full scan.
+- **Data types:** `INT` and `TEXT` only, no NULLs, case-sensitive names, no `UPDATE` yet.
+- **No statement-level rollback:** a statement that fails after changing pages aborts its whole transaction.
+- **One order for every B+ Tree node:** internal nodes are capped at 15 keys although 340 would fit, so trees are
+  taller than necessary (height 5 for 100,000 rows).
+- **Expensive commits:** every commit fsyncs twice, writes each changed page twice (WAL and database), and logs
+  whole 4 KB pages even for a one-row change.
+- **Recovery trusts only a clean prefix of the WAL:** corruption in the middle of the log loses every later
+  transaction, committed or not.
+- **Durability is only as strong as `os.fsync`:** on macOS that does not flush the drive's cache.
+- **Weak spots in testing:** process-kill tests cannot detect a missing fsync; the crash harness bypasses
+  `Database` and the catalog; `mid_wal_write` never tears the COMMIT record itself.
+- **Speed:** pure Python is 2.5x to 25x slower than SQLite on the same workloads (section 9.3).
+- **Unchecked misuse:** a double free in the pager, reopening a tree with the wrong order, or calling
+  `pager.flush()` directly are not detected.
 
-**Future work.** TODO: what would you add next and why (MVCC, steal/undo logging, checkpoints, secondary indexes)?
+**Future work**, in the order I would do it:
+1. **SQL executor and REPL**, to finish the MVP: map each AST node to `Database` calls, choose index or scan as in
+   8.2, and strip a trailing `;` in the REPL.
+2. **`EXPLAIN`**: cheap once the executor exists, since the plan is just which branch of 8.2 was taken, and it
+   makes the index-versus-scan difference visible from SQL.
+3. **Move the crash harness onto `Database`** so the catalog and root changes are also tested by killing the
+   process, and add a way to fire a failpoint on its nth hit, so `mid_wal_write` can tear the COMMIT record.
+4. **`UPDATE`**, as a delete plus insert inside one statement.
+5. **Separate fan-out for internal nodes** (or a byte-based fill rule), which would cut the tree height roughly in
+   half for large tables.
+6. **Deferred checkpointing**: keep committed pages in the WAL and copy them to the database file in the
+   background or every N commits, so a commit pays one fsync instead of two, like SQLite's WAL mode.
+7. **Secondary indexes**: a second B+ Tree mapping (column value, primary key) to nothing, kept up to date in the
+   same transaction as the table.
+8. **Steal with undo logging, and MVCC** last: the biggest changes, needed only for transactions larger than
+   memory and for concurrent readers.
 
 ---
 
 ## 12. What I learned
 
-TODO: the most important section. Suggested prompts:
-- The three bugs that taught me the most (link to `bug_log.md`).
-- One design decision I changed my mind about (link to `decisions.md`).
-- What surprised me about how real databases work.
-- How this changed how I think about the SQL I write.
+**The three bugs that taught me the most** (all in `bug_log.md`):
+1. **The crash harness crashed instead of reporting a failure.** To check that the harness could catch anything at
+   all, I deliberately broke recovery so that it also replayed uncommitted transactions. The harness then died
+   with a `PagerError` traceback instead of printing a violation, because it only caught B+ Tree errors. The
+   lesson: a checker has to treat *any* error while reading the result as a failure, and the only way to know a
+   test can fail is to make it fail on purpose. The same exercise showed that the `mid_wal_write` failpoint never
+   tears the COMMIT record, a gap I would not have found by reading the code.
+2. **Python prints `SyntaxError` differently from every other exception.** An uncaught `SQLSyntaxError` printed
+   `<no detail available>` with the caret in the wrong place, because Python builds a syntax error's traceback from
+   its `msg`, `text`, `offset` (1-based) and `end_offset` fields, not from its message. Subclassing a built-in
+   exception means taking on its conventions too.
+3. **A test helper silently replaced the function it was testing.** In `test_wal.py`, a helper named `commit` (to
+   build an expected COMMIT record) was defined after `from minidb.wal import commit`, so ten tests called the
+   helper instead of the real commit protocol. It was caught only because the tests failed with a confusing
+   `TypeError`; with slightly different arguments they could have passed while testing nothing.
+
+**A design decision I changed my mind about** (`decisions.md`). I first planned to put crash recovery in the
+transaction layer, on top of the pager. While working through the crash table I realised that after a crash in
+the middle of a database write, page 0 itself might be stale and the file could be shorter than its header says,
+so the pager might refuse to open the very file that recovery has to repair. Recovery therefore moved into
+`wal.py` and writes page images straight to the file before the pager is opened, and `open_with_recovery()`
+became the only safe way in. The order in which components are opened turned out to be part of the recovery
+design.
+
+**What surprised me about how real databases work.**
+- How much the no-steal decision simplifies: rollback is "forget the dirty pages", with no undo log at all, and
+  the price is that a transaction must fit in memory.
+- That logging *whole* page images makes recovery idempotent for free: writing the same 4 KB again changes
+  nothing, so a crash during recovery is harmless.
+- That `fsync` is a promise with fine print: on macOS, `os.fsync` does not even flush the drive's own cache, and
+  SQLite's default makes the same trade.
+- That a B+ Tree's root moves. Every split or collapse of the root changes the page id that the catalog has to
+  remember, and that update must happen in the same transaction or the table is lost.
+- That SQLite's WAL mode is cheaper per commit mainly because it *does less at commit time*: one fsync, and the
+  copy into the database file is deferred to a checkpoint.
+
+**How this changed how I think about the SQL I write.**
+- A `WHERE` on a column without an index is not a slightly slower query: at 100,000 rows it was about 8,400 times
+  slower than a primary-key lookup in my engine, and the gap grows with the table.
+- Auto-commit has a price per statement. Inserting rows one statement at a time paid for a full commit (two
+  fsyncs) per row; wrapping 1000 rows in one transaction was about 9x faster in MiniDB and about 45x faster in
+  SQLite.
+- Range queries on the primary key are cheap and do not depend on table size, which is a reason to choose the
+  primary key with the most common range queries in mind.
+- "COMMIT returned" is the exact moment of durability, and anything a client does before that point can be lost
+  without breaking any promise.
 
 ---
 
 ## Appendix A: Glossary
 
-TODO: page, fan-out, leaf split, WAL, LSN, fsync, torn write, idempotent, no-steal, redo, checkpoint.
+- **Page:** the fixed-size unit (4096 bytes in MiniDB) in which the database file is read, written and cached.
+  Page `n` is at byte `n * 4096`.
+- **Fan-out:** the number of children of an internal B+ Tree node. Higher fan-out means a shorter tree and fewer
+  page reads per lookup.
+- **Leaf split:** what happens when an insert makes a leaf hold too many keys: half of its entries move to a new
+  leaf, the two are linked, and the new leaf's first key is copied into the parent as a separator.
+- **WAL (write-ahead log):** an append-only file where changes are recorded, and made durable, before they are
+  applied to the database file.
+- **LSN (log sequence number):** the increasing number of a log record; it orders records, so recovery can replay
+  them in the order they were written.
+- **fsync:** the system call that forces a file's data from the operating system's cache to the storage device.
+  Until it returns, a power failure can lose the data.
+- **Torn write:** a write that was only partly completed when a crash happened, leaving a record or page that is
+  half new and half old (or half missing). MiniDB detects torn log records with a CRC.
+- **Idempotent:** having the same effect whether done once or several times. Redoing full page images is
+  idempotent, which is why a crash during recovery is safe.
+- **No-steal:** the buffer policy that never writes a page changed by an uncommitted transaction to the database
+  file. It makes rollback a matter of discarding dirty pages.
+- **Redo:** re-applying the changes of committed transactions from the log during recovery. MiniDB's recovery is
+  redo-only.
+- **Checkpoint:** the point at which logged changes are copied into the database file so the log can be
+  truncated. In MiniDB every commit is effectively a checkpoint; SQLite's WAL mode and PostgreSQL checkpoint less
+  often, so a commit only has to make the log durable.
 
 ## Appendix B: References
 
 - Course textbook chapters on indexing, transactions and recovery (Korth et al., Database System Concepts)
 - SQLite file format and WAL documentation
-- TODO: anything else you actually read
+- TODO (author): add anything else you actually read.
