@@ -68,6 +68,11 @@ class Pager:
         self.path = Path(path)
         self._cache: dict[int, bytes] = {}
         self._dirty: set[int] = set()
+        self._write_count = 0
+        # Header fields as of the last flush (or as loaded from the file);
+        # None while the header has never been written. discard_changes()
+        # restores them.
+        self._flushed_header: tuple[int, int, int] | None = None
 
         is_new = not self.path.exists() or self.path.stat().st_size == 0
         self._file = open(self.path, "r+b" if self.path.exists() else "w+b")
@@ -132,6 +137,7 @@ class Pager:
         self._num_pages = num_pages
         self._catalog_root = catalog_root
         self._free_list_head = free_head
+        self._flushed_header = (num_pages, catalog_root, free_head)
         self._cache[HEADER_PAGE_ID] = raw
 
     def _store_header(self) -> None:
@@ -140,6 +146,11 @@ class Pager:
         Called whenever a header field changes, so page 0 is flushed together
         with the pages whose allocation or freeing changed it.
         """
+        self._cache[HEADER_PAGE_ID] = self._encode_header()
+        self._dirty.add(HEADER_PAGE_ID)
+        self._write_count += 1
+
+    def _encode_header(self) -> bytes:
         page = bytearray(PAGE_SIZE)
         HEADER.pack_into(
             page,
@@ -150,8 +161,7 @@ class Pager:
             self._catalog_root,
             self._free_list_head,
         )
-        self._cache[HEADER_PAGE_ID] = bytes(page)
-        self._dirty.add(HEADER_PAGE_ID)
+        return bytes(page)
 
     # -- checks ------------------------------------------------------------
 
@@ -209,6 +219,7 @@ class Pager:
             raise PagerError(f"page data must be exactly {PAGE_SIZE} bytes, got {len(data)}")
         self._cache[page_id] = bytes(data)
         self._dirty.add(page_id)
+        self._write_count += 1
 
     @property
     def dirty_page_ids(self) -> list[int]:
@@ -218,6 +229,40 @@ class Pager:
         the WAL before flushing.
         """
         return sorted(self._dirty)
+
+    @property
+    def write_count(self) -> int:
+        """Number of page changes made through this pager so far (never reset).
+
+        Lets a caller ask "did anything change since I last looked?" by
+        comparing two readings. The transaction layer uses it to tell a
+        statement that failed before touching any page from one that failed
+        half-way through.
+        """
+        return self._write_count
+
+    def discard_changes(self) -> None:
+        """Forget every change since the last flush: this is ROLLBACK.
+
+        Because of no-steal, unflushed changes exist only in the cache, so
+        undoing them is just dropping the dirty pages (the next read loads
+        the old version from the file) and restoring the header fields.
+        No file I/O happens.
+        """
+        self._check_open()
+        for page_id in self._dirty:
+            del self._cache[page_id]
+        self._dirty.clear()
+
+        if self._flushed_header is None:
+            # The file has never been written: back to a brand-new database,
+            # whose header is still waiting for its first flush.
+            self._num_pages, self._catalog_root, self._free_list_head = 1, NO_PAGE, NO_PAGE
+            self._cache[HEADER_PAGE_ID] = self._encode_header()
+            self._dirty.add(HEADER_PAGE_ID)
+        else:
+            self._num_pages, self._catalog_root, self._free_list_head = self._flushed_header
+            self._cache[HEADER_PAGE_ID] = self._encode_header()
 
     # -- allocation --------------------------------------------------------
 
@@ -279,6 +324,7 @@ class Pager:
         self._file.flush()
         os.fsync(self._file.fileno())
         self._dirty.clear()
+        self._flushed_header = (self._num_pages, self._catalog_root, self._free_list_head)
 
     def close(self) -> None:
         """Close the file, discarding unflushed changes. Safe to call twice.

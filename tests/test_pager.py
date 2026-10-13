@@ -453,3 +453,69 @@ def test_use_after_close_raises(db_path: Path) -> None:
         pager.allocate_page()
     with pytest.raises(PagerError, match="closed"):
         pager.flush()
+
+
+# ---------------------------------------------------------------------------
+# discard_changes() (rollback support) and write_count
+# ---------------------------------------------------------------------------
+
+
+def test_discard_changes_restores_last_flushed_state(db_path: Path) -> None:
+    create_db_with_pages(db_path, 3)
+    pager = Pager(db_path)
+    pager.write_page(1, page_of(0xEE))
+    new_id = pager.allocate_page()
+    pager.free_page(2)
+    pager.catalog_root = 3
+
+    pager.discard_changes()
+    assert pager.dirty_page_ids == []
+    assert pager.read_page(1) == page_of(1)
+    assert pager.read_page(2) == page_of(2)
+    assert pager.num_pages == 4
+    assert pager.catalog_root == NO_PAGE
+    with pytest.raises(PagerError, match="out of range"):
+        pager.read_page(new_id)
+    assert pager.allocate_page() == 4  # allocation continues from the flushed state
+    pager.close()
+
+
+def test_discard_changes_keeps_earlier_flushes(db_path: Path) -> None:
+    pager = Pager(db_path)
+    first = pager.allocate_page()
+    pager.write_page(first, page_of(1))
+    pager.flush()
+    pager.write_page(first, page_of(2))
+    pager.allocate_page()
+    pager.discard_changes()
+    assert pager.read_page(first) == page_of(1)
+    assert pager.num_pages == 2
+    pager.close()
+
+
+def test_discard_changes_on_never_flushed_database(db_path: Path) -> None:
+    # The header itself has never reached the file, so it must stay dirty:
+    # the first flush still has to write it.
+    pager = Pager(db_path)
+    pager.write_page(pager.allocate_page(), page_of(1))
+    pager.discard_changes()
+    assert pager.num_pages == 1
+    assert pager.dirty_page_ids == [0]
+    pager.flush()
+    pager.close()
+    assert read_raw_header(db_path)[2] == 1  # num_pages
+
+
+def test_write_count_counts_every_page_change(db_path: Path) -> None:
+    pager = Pager(db_path)
+    start = pager.write_count
+    pager.read_page(0)
+    assert pager.write_count == start  # reads do not count
+    page_id = pager.allocate_page()  # new page + header
+    after_alloc = pager.write_count
+    assert after_alloc > start
+    pager.write_page(page_id, page_of(1))
+    assert pager.write_count == after_alloc + 1
+    pager.catalog_root = page_id
+    assert pager.write_count == after_alloc + 2
+    pager.close()

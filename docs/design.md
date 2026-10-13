@@ -122,6 +122,11 @@ empty. Reused pages are zero-filled.
   `write_page`, the one place that marks it dirty.
 - The cache is unbounded: nothing is ever evicted.
 
+- `discard_changes()` drops every dirty page from the cache and restores the header fields to their values at
+  the last flush (or to a brand-new database if the file was never written). No file I/O: this is ROLLBACK
+  (see 7.2). `write_count` counts page changes (never reset); comparing two readings tells whether anything
+  changed in between.
+
 TODO: explain in your own words what "no-steal" means and why it makes rollback trivial.
 
 **Limitations (as built).**
@@ -414,7 +419,6 @@ TODO: what does the OS do with a `write()` call, what is the page cache, and wha
 | Durability | TODO |
 
 **Limitations.** A transaction must fit in memory (no-steal). No concurrency. TODO: add more as you discover them.
-
 ---
 
 ## 8. SQL layer
