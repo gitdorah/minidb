@@ -136,7 +136,7 @@ class MiniDBEngine:
         return self.db.get(TABLE, key)
 
     def find_by_name(self, name: str) -> list[tuple]:
-        # No index on name: read every row and filter, as the executor will.
+        # No index on name: read every row and filter, as the executor's full-scan plan does.
         return [row for row in self.db.scan(TABLE) if row[1] == name]
 
     def range(self, low: int, high: int) -> list[tuple]:

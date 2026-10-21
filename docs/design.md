@@ -1,8 +1,8 @@
 # MiniDB Design Document
 
-> **Status.** This document describes MiniDB as built, as of 2026-10-14. Where the code differs from the
-> original proposal, section 1.1 says how and why. Components that are planned but not yet built are marked
-> **(not built)**.
+> **Status.** This document describes MiniDB as built, as of 2026-10-21. Where the code differs from the
+> original proposal, section 1.1 says how and why. Every MVP item is built; of the stretch goals, only `EXPLAIN`
+> is.
 
 - **Author:** Siddhesh K
 - **Course:** CECS202 Database Management Systems (Fast Learner Assignment)
@@ -30,10 +30,10 @@ process.
 
 **Non-goals.** Joins, concurrency, query optimization, network protocol, production readiness.
 
-**Current state.** Built and tested (343 tests): pager, B+ Tree, WAL with recovery, failpoints, catalog,
-transactions (`Database`), SQL tokenizer and parser, crash test harness, benchmarks. **Not built yet:** the SQL
-executor (`minidb/sql/executor.py`) and the REPL (`minidb/__main__.py`) are still empty modules, so SQL text can be
-parsed into an AST but not executed. Everything below the SQL layer is reachable through the `Database` Python API.
+**Current state.** The MVP is complete and tested (592 tests): pager, B+ Tree, WAL with recovery, failpoints,
+catalog, transactions (`Database`), SQL tokenizer, parser and executor, the REPL (`python -m minidb mydb.db`),
+crash test harness and benchmarks. Stretch goal built: `EXPLAIN`. Not built: `UPDATE`, secondary indexes,
+deferred checkpointing, MVCC (section 11).
 
 ### 1.1 Deviations from the original plan
 
@@ -44,9 +44,9 @@ of this document. Every difference, with the reason (details in `decisions.md`):
 
 | # | Plan | As built | Why |
 |---|---|---|---|
-| 1 | MVP includes a SQL executor and an interactive REPL | **Not built yet**: `executor.py` and `__main__.py` contain only docstrings | Work was done bottom-up, one module at a time; the executor and REPL are the remaining MVP items (section 11) |
+| 1 | MVP includes a SQL executor and an interactive REPL | Built as planned (8.2, 8.3); multi-row `DELETE` needed a new `Database.delete_many` so that it is one statement | Deleting row by row would make each row its own auto-commit transaction |
 | 2 | Crash harness checks the consistency of the database after kills | The harness drives a bare B+ Tree whose root it keeps in the header's `catalog_root`; it does not go through `Database` or the catalog | The harness was written before the catalog existed; moving it onto `Database` is listed as future work |
-| 3 | Stretch goals (`UPDATE`, `EXPLAIN`, secondary indexes, checkpointing, MVCC) | None built | MVP not finished yet (rule: stretch only after the MVP) |
+| 3 | Stretch goals (`UPDATE`, `EXPLAIN`, secondary indexes, checkpointing, MVCC) | `EXPLAIN` built (for `SELECT` and `DELETE`); the others are not | `EXPLAIN` was the one CLAUDE.md says to do first, after the MVP; the rest are future work (section 11) |
 
 **Structure and file layout**
 
@@ -79,7 +79,7 @@ of this document. Every difference, with the reason (details in `decisions.md`):
 | 18 | Recovery stops at the first invalid record | Same, and opening a WAL also *cuts off* the torn tail | Otherwise records appended after the garbage would never be read |
 | 19 | "Truncate the WAL" | Truncate is not fsynced | If the truncate is lost, recovery redoes pages that are already applied, which is harmless |
 | 20 | Every commit runs the protocol | A commit with no dirty pages does nothing | A read-only transaction has nothing to make durable |
-| 21 | Statement errors inside a transaction: unspecified | A statement that fails *before* writing any page leaves the transaction usable; one that fails *after* writing rolls the whole transaction back (`TransactionAbortedError`) | No per-statement undo log exists; `write_count` tells the two cases apart |
+| 21 | Statement errors inside a transaction: unspecified | A statement that fails *before* writing any page leaves the transaction usable; one that fails *after* writing rolls the whole transaction back (`TransactionAbortedError`; a Ctrl-C is re-raised as `KeyboardInterrupt` after the same cleanup) | No per-statement undo log exists; `write_count` tells the two cases apart |
 | 22 | Txn ids unspecified | Per-process counter from 1, not persisted | Ids only need to be unique within one WAL lifetime, and the WAL is empty after recovery |
 
 **Catalog and SQL**
@@ -95,7 +95,7 @@ of this document. Every difference, with the reason (details in `decisions.md`):
 
 | # | Plan | As built | Why |
 |---|---|---|---|
-| 27 | Benchmarks run SQL through the executor | Run through the `Database` Python API (no executor yet); the non-key lookup is `scan` + a Python filter | Executor not built; this is what the executor will do |
+| 27 | Benchmarks run SQL through the executor | Run through the `Database` Python API; the non-key lookup is `scan` + a Python filter, exactly what the executor's full-scan plan does | The benchmarks were written before the executor and measure the access paths themselves. SQL adds a constant of about 11 µs per statement (tokenize, parse, plan; measured at N = 10k), the same for every plan (9.3) |
 | 28 | "Commit with fsync vs without" | MiniDB "without" patches `os.fsync` to a no-op inside the benchmark only | The engine should not have a switch that silently disables durability |
 
 ---
@@ -104,10 +104,10 @@ of this document. Every difference, with the reason (details in `decisions.md`):
 
 | Syllabus module | Concept | Where it appears in MiniDB |
 |---|---|---|
-| Module 2 (SQL) | DDL, DML, SELECT with conditions | `sql/tokenizer.py`, `sql/parser.py` (mini SQL subset; executor not built yet) |
+| Module 2 (SQL) | DDL, DML, SELECT with conditions | `sql/tokenizer.py`, `sql/parser.py`, `sql/executor.py`, the REPL (mini SQL subset) |
 | Module 4 (Database Design) | Keys, schemas | `catalog.py`, primary key requirement |
 | Module 5 (Transactions) | Atomicity, durability, recovery | `wal.py`, `txn.py`, crash test |
-| Module 6 (Query Processing) | Index vs full scan, query plans | benchmarks (experiment 1); planned `executor.py` and `EXPLAIN` (not built) |
+| Module 6 (Query Processing) | Index vs full scan, query plans | `sql/executor.py` (plan choice), `EXPLAIN`, benchmarks (experiment 1) |
 | **Beyond the syllabus** | Page layout, B+ Tree implementation, write-ahead logging, fsync semantics, crash injection | `pager.py`, `btree.py`, `wal.py`, `failpoints.py` |
 
 How each beyond-syllabus topic extends the course material:
@@ -128,9 +128,10 @@ How each beyond-syllabus topic extends the course material:
 
 ```
 SQL text
-   |  tokenizer -> parser -> AST            (built)
+   |  REPL (__main__.py): reads statements up to ';', prints results
+   |  tokenizer -> parser -> AST
    v
-executor        index lookup / range scan / full scan    (NOT BUILT)
+executor        index lookup / range scan / full scan, EXPLAIN
    |
 Database (txn.py)   begin / commit / rollback, auto-commit, statement rules
    |      \
@@ -146,8 +147,10 @@ pager      wal     4 KB page cache + dirty set  |  log records, commit(), recove
 What each layer does, and what it must *not* know:
 - **Tokenizer / parser** turn text into tokens and an AST, and report syntax errors with a position. They know the
   grammar and nothing else: not whether a table exists, not the storage format.
-- **Executor (not built)** will turn an AST into calls on `Database`, choosing index lookup, range scan or full
-  scan from the shape of the `WHERE` clause. It should not know about pages or the WAL.
+- **REPL** decides when a statement is complete and how results look. It knows no SQL beyond where a quoted
+  string starts and ends.
+- **Executor** turns an AST into calls on `Database`, choosing index lookup, range scan or full scan from the
+  shape of the `WHERE` clause. It does not know about pages or the WAL.
 - **Database (`txn.py`)** opens the files with recovery, owns the catalog, and wraps every statement in a
   transaction (explicit or auto-commit). It knows *when* to commit or discard, but not *how* pages are logged
   or laid out.
@@ -685,6 +688,9 @@ end if the root moved.
   file I/O) + `catalog.reload()`.
 - **Auto-commit:** a statement with no open transaction commits on success; on any error its changes are
   discarded and the original error is raised.
+- **Interrupts:** statement cleanup catches `BaseException`, so a Ctrl-C (`KeyboardInterrupt`) in the middle of a
+  statement is handled like any other failure, and is then re-raised as itself (bug log: an interrupted
+  statement's pages used to be committed by the next statement).
 - **Errors inside an explicit transaction:** the pager counts page writes (`write_count`). If a statement fails
   and the count did not change, nothing happened: the error is raised and the transaction continues. This covers
   all validation errors (duplicate key, bad row, unknown table, existing table), because they are all checked
@@ -698,7 +704,7 @@ end if the root moved.
 
 | ACID property | How MiniDB provides it |
 |---|---|
-| Atomicity | All of a transaction's changes are dirty pages in memory until commit (no-steal). Rollback, a failed auto-commit statement, or closing without committing drops them, with nothing to undo on disk. A crash before the COMMIT record is durable leaves the database untouched; a crash after it is finished by redo, which rewrites *every* page of the transaction. A table's root change, its catalog entry and the header are part of the same transaction. |
+| Atomicity | All of a transaction's changes are dirty pages in memory until commit (no-steal). Rollback, a failed or interrupted auto-commit statement, or closing without committing drops them, with nothing to undo on disk. A crash before the COMMIT record is durable leaves the database untouched; a crash after it is finished by redo, which rewrites *every* page of the transaction. A table's root change, its catalog entry and the header are part of the same transaction. |
 | Consistency | Enforced: primary key uniqueness (the B+ Tree rejects duplicate keys), exactly one `INT PRIMARY KEY` per table, column count and types of every row (INT/TEXT only, bool rejected, i64 range), the 256-byte row limit, and the B+ Tree's structural invariants (tested, not checked at runtime). **Not** enforced, because the features do not exist: `NOT NULL`/`NULL` (there are no NULLs), `UNIQUE` on non-key columns, foreign keys, `CHECK` constraints, triggers. |
 | Isolation | Provided trivially, not by any mechanism: one `Database` object runs one transaction at a time in a single thread, so transactions are serial. There are no locks. Two `Database` objects (or two processes) opening the same file are **not** isolated or even safe: nothing prevents it, and they would overwrite each other's pages and WAL. |
 | Durability | `commit()` returns only after the WAL (with every page image and the COMMIT record) has been fsynced, and then after the database file has been written and fsynced. On every open, recovery redoes any committed transaction found in the WAL. Checked by the crash tests (200-run harness, per-failpoint tests). Limited by what `os.fsync` guarantees (6.6). |
@@ -964,7 +970,7 @@ below are copies in `docs/img/` from the run of 2026-10-13.
 
 **How each experiment is run (as built).**
 - **1:** PK lookup = `Database.get` (one B+ Tree descent). Non-key lookup = `Database.scan` of the whole table +
-  a Python filter on `name`, which is what the planned executor will do for a non-key `WHERE`. SQLite:
+  a Python filter on `name`, which is exactly what the executor's full-scan plan does for a non-key `WHERE`. SQLite:
   `WHERE id = ?` vs `WHERE name = ?` (no index on `name`).
 - **2:** `scan(low, low + 99)`, which always returns 100 rows; SQLite `WHERE id BETWEEN ? AND ? ORDER BY id`.
 - **3:** 2000 rows inserted with 1, 10, 100 or 1000 rows per commit. Batch size 1 is auto-commit.
@@ -995,6 +1001,12 @@ Medians from the default run (N = 100k for the read experiments):
 In MiniDB at N = 100k the index is about 8,400x faster than a full scan (about 74,000x at N = 1M in a separate
 `--include-1m` run, 3 repeats). Batching 1000 rows per commit gives about 9x the insert throughput of committing
 every row. Exact numbers vary by a few percent between runs.
+
+**Cost of the SQL layer** (not in the charts). The benchmarks call `Database` directly. Running the same lookups
+through `execute()` adds about 11 µs per statement for tokenizing, parsing and planning (N = 10k: PK lookup 5.4 µs
+through the API, 16.7 µs through SQL; a full scan 5.7 ms either way). The overhead is the same for every plan, so
+it triples the cost of a PK lookup but disappears inside a scan. Through SQL, the index-versus-scan gap at
+N = 100k would be roughly 3,000x instead of 8,400x (an estimate from these two measurements, not a separate run).
 
 **Experiment 1: point lookup.**
 
@@ -1048,7 +1060,7 @@ hardware or settings that force data to stable media, fsync would cost milliseco
 | Concurrency | Single writer, single process, no locking | Many readers, one writer at a time (database-level write lock); in WAL mode readers and the writer do not block each other | Many concurrent readers and writers; MVCC snapshots, row-level locks, several isolation levels up to serializable |
 | Row storage | One row per B+ Tree leaf cell, at most 256 bytes; larger rows are rejected | Variable-length records inside B-tree cells; large records spill into overflow pages | Variable-length tuples in heap pages (8 KB by default); large values are compressed and/or moved out of line (TOAST) |
 | Index types | One B+ Tree per table, on the INT primary key only (the table is stored in it) | Table B-tree on the rowid (or `WITHOUT ROWID` tables), plus any number of secondary B-tree indexes, including partial and expression indexes; R-tree and full-text through extensions | B-tree (default), hash, GiST, SP-GiST, GIN and BRIN; secondary indexes over the heap, partial and expression indexes |
-| Query planning | Planned (not built): one rule, "use the primary-key index if the `WHERE` allows it, else scan" | Cost-based planner that chooses indexes and join order, using statistics from `ANALYZE` when available; `EXPLAIN QUERY PLAN` | Cost-based optimizer using table statistics, choosing among scan types and join algorithms (nested loop, hash, merge); `EXPLAIN` / `EXPLAIN ANALYZE` |
+| Query planning | One rule: "use the primary-key index if the `WHERE` allows it, else scan" (8.2); `EXPLAIN` shows the choice | Cost-based planner that chooses indexes and join order, using statistics from `ANALYZE` when available; `EXPLAIN QUERY PLAN` | Cost-based optimizer using table statistics, choosing among scan types and join algorithms (nested loop, hash, merge); `EXPLAIN` / `EXPLAIN ANALYZE` |
 | Page size | Fixed 4096 bytes | 4096 by default, configurable from 512 to 65536 | 8 KB by default (compile-time setting) |
 
 ---
@@ -1056,14 +1068,17 @@ hardware or settings that force data to stable media, fsync would cost milliseco
 ## 11. Limitations and future work
 
 **Limitations** (each is detailed in its section; listed here together):
-- **Missing MVP pieces:** there is no SQL executor and no REPL, so SQL statements can be parsed but not run, and
-  `EXPLAIN` does not exist. The engine is usable only through the `Database` Python API.
+- **A small SQL subset** (8.1): one condition per `WHERE` (no `AND`/`OR`), no `ORDER BY` (results are always in
+  primary-key order), no `LIMIT`, no `UPDATE`, no expressions or functions, no comments in SQL text. `TEXT`
+  compares by Unicode code point, with no collation.
+- **Queries materialize their rows:** `Database.scan` returns a list, so a full scan holds the whole table's rows
+  in memory before filtering, and a `DELETE` holds every matching key before deleting.
 - **Transactions must fit in memory** (no-steal), and the page cache never evicts anything, so even read-only
   workloads keep every page they touched in memory (about 1 GB for a 1M-row table).
 - **No concurrency and no file locking:** one `Database` object at a time per file; opening the same file twice
   can corrupt it.
 - **Rows are limited to 256 bytes** and there are no overflow pages; schemas are limited by the same 256 bytes.
-- **Only the primary key is indexed:** any `WHERE` on another column will be a full scan.
+- **Only the primary key is indexed:** any `WHERE` on another column is a full scan; so is `pk != v`.
 - **Data types:** `INT` and `TEXT` only, no NULLs, case-sensitive names, no `UPDATE` yet.
 - **No statement-level rollback:** a statement that fails after changing pages aborts its whole transaction.
 - **One order for every B+ Tree node:** internal nodes are capped at 15 keys although 340 would fit, so trees are
@@ -1074,26 +1089,25 @@ hardware or settings that force data to stable media, fsync would cost milliseco
   transaction, committed or not.
 - **Durability is only as strong as `os.fsync`:** on macOS that does not flush the drive's cache.
 - **Weak spots in testing:** process-kill tests cannot detect a missing fsync; the crash harness bypasses
-  `Database` and the catalog; `mid_wal_write` never tears the COMMIT record itself.
+  `Database`, the catalog and SQL; `mid_wal_write` never tears the COMMIT record itself.
+- **SQL costs about 11 µs per statement** on top of the storage work (9.3), because every statement is
+  tokenized, parsed and planned from scratch; there are no prepared statements.
 - **Speed:** pure Python is 2.5x to 25x slower than SQLite on the same workloads (section 9.3).
 - **Unchecked misuse:** a double free in the pager, reopening a tree with the wrong order, or calling
   `pager.flush()` directly are not detected.
 
-**Future work**, in the order I would do it:
-1. **SQL executor and REPL**, to finish the MVP: map each AST node to `Database` calls, choose index or scan as in
-   8.2, and strip a trailing `;` in the REPL.
-2. **`EXPLAIN`**: cheap once the executor exists, since the plan is just which branch of 8.2 was taken, and it
-   makes the index-versus-scan difference visible from SQL.
-3. **Move the crash harness onto `Database`** so the catalog and root changes are also tested by killing the
+**Future work**, in the order I would do it (the SQL executor, the REPL and `EXPLAIN`, which used to head this
+list, are built):
+1. **Move the crash harness onto `Database`** so the catalog and root changes are also tested by killing the
    process, and add a way to fire a failpoint on its nth hit, so `mid_wal_write` can tear the COMMIT record.
-4. **`UPDATE`**, as a delete plus insert inside one statement.
-5. **Separate fan-out for internal nodes** (or a byte-based fill rule), which would cut the tree height roughly in
+2. **`UPDATE`**, as a delete plus insert inside one statement.
+3. **Separate fan-out for internal nodes** (or a byte-based fill rule), which would cut the tree height roughly in
    half for large tables.
-6. **Deferred checkpointing**: keep committed pages in the WAL and copy them to the database file in the
+4. **Deferred checkpointing**: keep committed pages in the WAL and copy them to the database file in the
    background or every N commits, so a commit pays one fsync instead of two, like SQLite's WAL mode.
-7. **Secondary indexes**: a second B+ Tree mapping (column value, primary key) to nothing, kept up to date in the
+5. **Secondary indexes**: a second B+ Tree mapping (column value, primary key) to nothing, kept up to date in the
    same transaction as the table.
-8. **Steal with undo logging, and MVCC** last: the biggest changes, needed only for transactions larger than
+6. **Steal with undo logging, and MVCC** last: the biggest changes, needed only for transactions larger than
    memory and for concurrent readers.
 
 ---
