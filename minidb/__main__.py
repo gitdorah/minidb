@@ -43,6 +43,7 @@ SQL:
   SELECT * FROM t [WHERE column op value];      op: = != < <= > >=
   SELECT col1, col2 FROM t [WHERE ...];
   DELETE FROM t [WHERE column op value];
+  EXPLAIN SELECT ...;  EXPLAIN DELETE ...;   show the plan (index or scan)
   BEGIN;  COMMIT;  ROLLBACK;
 
 Commands:

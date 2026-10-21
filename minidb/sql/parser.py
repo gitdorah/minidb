@@ -1,13 +1,14 @@
 """SQL parser: turns a token list into an AST.
 
 Responsible for the mini SQL grammar (CREATE TABLE, INSERT, SELECT ... WHERE,
-DELETE, BEGIN, COMMIT, ROLLBACK) and for clear syntax errors. Produces plain
+DELETE, BEGIN, COMMIT, ROLLBACK, and EXPLAIN) and for clear syntax errors. Produces plain
 AST objects; does not touch storage.
 
 Recursive descent: one method per grammar rule (docs/design.md 8.1), each
 consuming exactly the tokens its rule describes:
 
-    statement  := create | insert | select | delete | "BEGIN" | "COMMIT" | "ROLLBACK"
+    statement  := explain | create | insert | select | delete | "BEGIN" | "COMMIT" | "ROLLBACK"
+    explain    := "EXPLAIN" ( select | delete )
     create     := "CREATE" "TABLE" ident "(" coldef { "," coldef } ")"
     coldef     := ident type [ "PRIMARY" "KEY" ]
     type       := "INT" | "TEXT"
@@ -93,10 +94,17 @@ class Rollback:
     pass
 
 
-Statement = Union[CreateTable, Insert, Select, Delete, Begin, Commit, Rollback]
+@dataclass(frozen=True)
+class Explain:
+    """Show the plan ``statement`` would use, without running it."""
+
+    statement: Union[Select, Delete]
+
+
+Statement = Union[CreateTable, Insert, Select, Delete, Begin, Commit, Rollback, Explain]
 
 COMPARISON_OPS = ("=", "!=", "<", "<=", ">", ">=")
-STATEMENT_KEYWORDS = ("CREATE", "INSERT", "SELECT", "DELETE", "BEGIN", "COMMIT", "ROLLBACK")
+STATEMENT_KEYWORDS = ("CREATE", "INSERT", "SELECT", "DELETE", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN")
 
 
 def parse(text: str) -> Statement:
@@ -169,7 +177,7 @@ class Parser:
     # -- grammar rules -----------------------------------------------------
 
     def parse_statement(self) -> Statement:
-        """statement := create | insert | select | delete | BEGIN | COMMIT | ROLLBACK, then end of input."""
+        """statement := explain | create | insert | select | delete | BEGIN | COMMIT | ROLLBACK, then end of input."""
         token = self.current
         if token.kind != "KEYWORD" or token.value not in STATEMENT_KEYWORDS:
             raise self.error(f"a statement ({', '.join(STATEMENT_KEYWORDS)})")
@@ -182,6 +190,7 @@ class Parser:
             "BEGIN": lambda: self._single_keyword(Begin()),
             "COMMIT": lambda: self._single_keyword(Commit()),
             "ROLLBACK": lambda: self._single_keyword(Rollback()),
+            "EXPLAIN": self.parse_explain,
         }
         statement = rules[str(token.value)]()
 
@@ -198,6 +207,19 @@ class Parser:
     def _single_keyword(self, node: Statement) -> Statement:
         self.advance()
         return node
+
+    def parse_explain(self) -> Explain:
+        """explain := EXPLAIN ( select | delete )
+
+        Only statements that have a plan can be explained. EXPLAIN EXPLAIN is
+        rejected by the same check, since EXPLAIN is neither SELECT nor DELETE.
+        """
+        self.expect_keyword("EXPLAIN")
+        if self.at_keyword("SELECT"):
+            return Explain(self.parse_select())
+        if self.at_keyword("DELETE"):
+            return Explain(self.parse_delete())
+        raise self.error("SELECT or DELETE after EXPLAIN")
 
     def parse_create(self) -> CreateTable:
         """create := CREATE TABLE ident "(" coldef { "," coldef } ")" """

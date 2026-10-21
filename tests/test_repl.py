@@ -306,7 +306,7 @@ def test_schema_command(users: Database) -> None:
 
 def test_help_command_lists_commands_and_statements(db: Database) -> None:
     out, _, _, _ = run(db, ".help")
-    for word in (".tables", ".schema", ".quit", "CREATE TABLE", "SELECT", "BEGIN"):
+    for word in (".tables", ".schema", ".quit", "CREATE TABLE", "SELECT", "BEGIN", "EXPLAIN"):
         assert word in out
 
 

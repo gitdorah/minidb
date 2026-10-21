@@ -13,6 +13,9 @@ The plan is one rule on the shape of the WHERE clause (docs/design.md 8.2):
     pk < v, pk <= v, pk > v, pk >= v INDEX RANGE SCAN   scan(table, low/high bounds)
     pk != v, or any non-key column  FULL SCAN          scan(table) + filter in Python
 
+``EXPLAIN SELECT ...`` / ``EXPLAIN DELETE ...`` returns the chosen plan as text
+without reading or deleting a row, so the rule above can be seen from SQL.
+
 The executor never touches pages or the WAL. Every write goes through one
 Database method, so the transaction rules (auto-commit, abort on a half-done
 statement) live in one place, txn.py.
@@ -37,6 +40,7 @@ from minidb.sql.parser import (
     Condition,
     CreateTable,
     Delete,
+    Explain,
     Insert,
     Literal,
     Rollback,
@@ -96,8 +100,9 @@ class Result:
 
     ``status`` is a short tag in the style of PostgreSQL's command tags:
     "CREATE TABLE", "INSERT 1", "SELECT 3", "DELETE 2", "BEGIN", "COMMIT",
-    "ROLLBACK". ``columns`` and ``rows`` are filled for SELECT only.
-    ``plan`` is set for SELECT and DELETE.
+    "ROLLBACK", "EXPLAIN". ``columns`` and ``rows`` are filled for SELECT and EXPLAIN.
+    ``plan`` is set for SELECT, DELETE and EXPLAIN (which returns its
+    description as a one-row, one-column table).
     """
 
     status: str
@@ -132,6 +137,8 @@ def execute_statement(db: Database, statement: Statement) -> Result:
     if isinstance(statement, Rollback):
         db.rollback()
         return Result("ROLLBACK")
+    if isinstance(statement, Explain):
+        return run_explain(db, statement)
     raise TypeError(f"not a statement: {statement!r}")
 
 
@@ -154,11 +161,16 @@ def run_insert(db: Database, statement: Insert) -> Result:
 
 def run_select(db: Database, statement: Select) -> Result:
     schema = db.catalog.get(statement.table)
-    names = statement.columns if statement.columns is not None else schema.column_names
-    positions = [column_position(schema, name) for name in names]
+    names, positions = select_list(schema, statement)
     plan = choose_plan(schema, statement.where)
     rows = tuple(tuple(row[i] for i in positions) for row in fetch_rows(db, schema, plan))
-    return Result(f"SELECT {len(rows)}", tuple(names), rows, plan)
+    return Result(f"SELECT {len(rows)}", names, rows, plan)
+
+
+def select_list(schema: TableSchema, statement: Select) -> tuple[tuple[str, ...], list[int]]:
+    """The output column names and their positions in a stored row (* = all, in table order)."""
+    names = statement.columns if statement.columns is not None else schema.column_names
+    return tuple(names), [column_position(schema, name) for name in names]
 
 
 def run_delete(db: Database, statement: Delete) -> Result:
@@ -172,6 +184,21 @@ def run_delete(db: Database, statement: Delete) -> Result:
     keys = [row[schema.pk_index] for row in fetch_rows(db, schema, plan)]
     deleted = db.delete_many(statement.table, keys)
     return Result(f"DELETE {deleted}", plan=plan)
+
+
+def run_explain(db: Database, statement: Explain) -> Result:
+    """The plan the inner SELECT or DELETE would use, without reading or deleting any row.
+
+    The inner statement is checked exactly as if it were run (table, columns,
+    types), so EXPLAIN never describes a statement that would fail. The
+    result is a one-column table, like PostgreSQL's EXPLAIN ("QUERY PLAN").
+    """
+    inner = statement.statement
+    schema = db.catalog.get(inner.table)
+    if isinstance(inner, Select):
+        select_list(schema, inner)
+    plan = choose_plan(schema, inner.where)
+    return Result("EXPLAIN", ("QUERY PLAN",), ((plan.describe(),),), plan)
 
 
 # -- planning -------------------------------------------------------------------

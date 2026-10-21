@@ -721,7 +721,8 @@ end if the root moved.
 ### 8.1 Supported grammar (as built)
 
 ```
-statement  := create | insert | select | delete | "BEGIN" | "COMMIT" | "ROLLBACK"
+statement  := explain | create | insert | select | delete | "BEGIN" | "COMMIT" | "ROLLBACK"
+explain    := "EXPLAIN" ( select | delete )
 create     := "CREATE" "TABLE" ident "(" coldef { "," coldef } ")"
 coldef     := ident type [ "PRIMARY" "KEY" ]
 type       := "INT" | "TEXT"
@@ -739,21 +740,22 @@ checks syntax only.)
 Code: `minidb/sql/tokenizer.py`, `minidb/sql/parser.py`. Tests: `tests/test_sql.py`.
 
 **Lexical rules** (where the grammar is silent):
-- Keywords (`BEGIN COMMIT CREATE DELETE FROM INSERT INT INTO KEY PRIMARY ROLLBACK SELECT TABLE TEXT VALUES WHERE`)
+- Keywords (`BEGIN COMMIT CREATE DELETE EXPLAIN FROM INSERT INT INTO KEY PRIMARY ROLLBACK SELECT TABLE TEXT VALUES WHERE`)
   are case-insensitive and reserved: they cannot be used as table or column names. Identifiers
   (`[A-Za-z_][A-Za-z0-9_]*`) keep their case.
 - An integer is digits with an optional `-` directly in front (`-5`; `- 5` is an error). The grammar has no
   subtraction, so the tokenizer can read the sign as part of the number. It must fit in i64.
 - Strings use single quotes; `''` inside a string is one quote (`'it''s'`). Strings may contain newlines.
   Double quotes are an error with a hint.
-- `;` is not part of the grammar and is rejected. The planned REPL (not built) is meant to use it to end a
-  statement and strip it before parsing.
+- `;` is not part of the grammar and is rejected. The REPL (8.3) uses it to end a statement and strips it
+  before parsing.
 - Anything after a complete statement is an error ("unexpected identifier 'AND' after the end of the
   statement"), so unsupported syntax is never silently ignored.
 
 **AST** (frozen dataclasses in `parser.py`): `CreateTable(table, columns: tuple[ColumnDef])`,
 `ColumnDef(name, type, primary_key)`, `Insert(table, values)`, `Select(table, columns | None for *, where)`,
-`Delete(table, where)`, `Condition(column, op, value)`, `Begin()`, `Commit()`, `Rollback()`. `ColumnDef` is
+`Delete(table, where)`, `Condition(column, op, value)`, `Begin()`, `Commit()`, `Rollback()`,
+`Explain(statement)` (a `Select` or `Delete`). `ColumnDef` is
 separate from the catalog's `Column` so the parser does not depend on the storage layers.
 
 **Errors.** `SQLSyntaxError` (subclass of Python's `SyntaxError`) with the message "expected X, found Y at
@@ -841,6 +843,24 @@ this is a two-level tree (printed from the real database):
 | `SELECT name FROM users WHERE id > 37` | `INDEX RANGE SCAN ... (id > 37)` | root, leaf 7 (start after 37, run to the end) | `SELECT 3`: user38, user39, user40 |
 | `SELECT id, name FROM users WHERE age = 3` | `FULL SCAN on users, filter (age = 3)` | root, then all 5 leaves | `SELECT 4`: ids 9, 19, 29, 39 |
 | `DELETE FROM users WHERE id >= 38` | `INDEX RANGE SCAN ... (id >= 38)` | as for a range scan, then 3 deletes in one commit | `DELETE 3` |
+
+**`EXPLAIN`** (stretch goal, built). `EXPLAIN SELECT ...` and `EXPLAIN DELETE ...` return the plan the statement
+would use, as a one-column table named `QUERY PLAN` (the same shape as PostgreSQL's `EXPLAIN`), without reading
+or deleting any row. The inner statement is checked exactly as if it ran (table, columns, literal types), so
+`EXPLAIN` never describes a statement that would fail.
+
+```
+minidb> EXPLAIN SELECT * FROM users WHERE id = 42;
+QUERY PLAN
+-------------------------------------------------
+INDEX LOOKUP on users using primary key (id = 42)
+(1 row)
+minidb> EXPLAIN SELECT * FROM users WHERE name = 'bob';
+QUERY PLAN
+-----------------------------------------
+FULL SCAN on users, filter (name = 'bob')
+(1 row)
+```
 
 The tests prove that the plan label is not just a label: a spy on `Database.get` and `Database.scan` checks that
 `id = 5` makes exactly one `get(5)` call and that `id > 5` makes one `scan(low=5, low_inclusive=False)` call, never

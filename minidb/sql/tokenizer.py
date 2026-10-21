@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 KEYWORDS = frozenset(
     {
-        "BEGIN", "COMMIT", "CREATE", "DELETE", "FROM", "INSERT", "INT", "INTO", "KEY",
+        "BEGIN", "COMMIT", "CREATE", "DELETE", "EXPLAIN", "FROM", "INSERT", "INT", "INTO", "KEY",
         "PRIMARY", "ROLLBACK", "SELECT", "TABLE", "TEXT", "VALUES", "WHERE",
     }
 )  # fmt: skip

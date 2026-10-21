@@ -57,6 +57,7 @@ from minidb.sql.parser import (
     Condition,
     CreateTable,
     Delete,
+    Explain,
     Insert,
     Rollback,
     Select,
@@ -222,6 +223,9 @@ VALID = [
     ("BEGIN", Begin()),
     ("commit", Commit()),
     ("Rollback", Rollback()),
+    # EXPLAIN (stretch goal): wraps a SELECT or DELETE
+    ("EXPLAIN SELECT * FROM users WHERE id = 1", Explain(Select("users", None, Condition("id", "=", 1)))),
+    ("explain delete from users", Explain(Delete("users", None))),
 ]
 
 
@@ -245,6 +249,10 @@ INVALID = [
     ("", 1, "expected a statement"),
     ("   ", 4, "expected a statement"),
     ("SELEC * FROM t", 1, "expected a statement"),
+    ("EXPLAIN", 8, "expected SELECT or DELETE after EXPLAIN, found end of input"),
+    ("EXPLAIN INSERT INTO t VALUES (1)", 9, "expected SELECT or DELETE after EXPLAIN, found keyword INSERT"),
+    ("EXPLAIN EXPLAIN SELECT * FROM t", 9, "expected SELECT or DELETE after EXPLAIN"),
+    ("SELECT explain FROM t", 8, "expected '*' or a column name, found keyword EXPLAIN"),
     ("42", 1, "expected a statement"),
     ("SELECT * FORM t", 10, "expected FROM"),
     ("SELECT FROM t", 8, "expected '*' or a column name"),
@@ -673,3 +681,61 @@ def test_data_written_through_sql_survives_reopen(db: Database, db_path: Path) -
         assert result.rows == tuple((i, f"v{i}") for i in range(91, 100))
         assert execute(reopened, "SELECT * FROM t").status == "SELECT 100"
         reopened.check_invariants()
+
+
+# -- EXPLAIN (stretch goal) ---------------------------------------------------
+
+
+@pytest.mark.parametrize(("where", "access"), PLAN_CASES, ids=[w or "no-where" for w, _ in PLAN_CASES])
+def test_explain_shows_the_plan_select_would_use(users: Database, where: str, access: str) -> None:
+    result = execute(users, f"EXPLAIN SELECT * FROM users {where}")
+    assert result.status == "EXPLAIN"
+    assert result.plan == execute(users, f"SELECT * FROM users {where}").plan
+    assert result.plan.access == access
+    assert result.columns == ("QUERY PLAN",)
+    assert result.rows == ((result.plan.describe(),),)
+
+
+@pytest.mark.parametrize(
+    ("sql", "text"),
+    [
+        ("SELECT * FROM users WHERE id = 5", "INDEX LOOKUP on users using primary key (id = 5)"),
+        ("SELECT name FROM users WHERE id > -5", "INDEX RANGE SCAN on users using primary key (id > -5)"),
+        ("SELECT * FROM users", "FULL SCAN on users"),
+        ("SELECT * FROM users WHERE id != 5", "FULL SCAN on users, filter (id != 5)"),
+        ("SELECT * FROM users WHERE name = 'it''s'", "FULL SCAN on users, filter (name = 'it''s')"),
+        ("DELETE FROM users WHERE id <= 3", "INDEX RANGE SCAN on users using primary key (id <= 3)"),
+    ],
+)
+def test_explain_text(users: Database, sql: str, text: str) -> None:
+    assert execute(users, f"EXPLAIN {sql}").rows == ((text,),)
+
+
+def test_explain_reads_no_rows(users: Database, monkeypatch) -> None:
+    calls = record_access_paths(monkeypatch)
+    execute(users, "EXPLAIN SELECT * FROM users WHERE name = 'x'")
+    execute(users, "EXPLAIN DELETE FROM users")
+    assert calls == []
+
+
+def test_explain_delete_deletes_nothing(users: Database, db_path: Path) -> None:
+    wal_size = db_path.with_suffix(".wal").stat().st_size
+    db_bytes = db_path.read_bytes()
+    execute(users, "EXPLAIN DELETE FROM users WHERE id < 30")
+    assert users.scan("users") == USER_ROWS
+    assert db_path.read_bytes() == db_bytes
+    assert db_path.with_suffix(".wal").stat().st_size == wal_size
+
+
+@pytest.mark.parametrize(
+    ("sql", "error"),
+    [
+        ("EXPLAIN SELECT * FROM nope", TableNotFoundError),
+        ("EXPLAIN SELECT nope FROM users", ExecutionError),
+        ("EXPLAIN SELECT * FROM users WHERE id = 'x'", ExecutionError),
+        ("EXPLAIN DELETE FROM users WHERE nope = 1", ExecutionError),
+    ],
+)
+def test_explain_checks_the_statement_like_running_it(users: Database, sql: str, error: type) -> None:
+    with pytest.raises(error):
+        execute(users, sql)
