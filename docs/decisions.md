@@ -115,3 +115,12 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-14: Benchmarks measure a warm cache and report the median of 5 repeats
 **Alternatives:** cold cache (drop OS caches between runs); mean with standard deviation. **Reason:** MiniDB's page cache never evicts, so a cold MiniDB run would only be cold for the first touch of each page; warm measures what the experiments are about (cost of each access path). The median ignores one-off spikes (GC, OS scheduling); min and max are kept in the CSV.
+
+## 2026-10-21: Multi-row `DELETE` runs through a new `Database.delete_many()` (one statement)
+**Alternatives:** the executor calls `delete()` once per matching key (each row its own auto-commit transaction); the executor wraps the loop in its own `begin()`/`commit()`. **Reason:** one row per transaction breaks atomicity of the statement (a failure half-way leaves half the rows deleted) and pays a full commit per row. Wrapping in the executor would duplicate the statement rules of txn.py and get them wrong inside an explicit transaction (a later delete failing before it writes would leave the earlier deletes applied). `delete_many` runs the whole batch under `Database._run`, so it gets one commit and the existing all-or-nothing rules. This is an edit to txn.py made while building the executor.
+
+## 2026-10-21: A `WHERE` literal of the wrong type is an error, not "no rows"
+**Alternatives:** SQLite-style comparison across types (every INT sorts before every TEXT); silently return no rows. **Reason:** MiniDB has exactly two types and no implicit conversion anywhere else (`INSERT` rejects a wrong type too). In Python, `<` between int and str raises `TypeError` half-way through a scan, and `=` is always false, which would hide a typo such as `WHERE id = '5'`. Checking before any read gives one clear message that names the column.
+
+## 2026-10-21: The executor returns a `Result`; the REPL formats it
+**Alternatives:** the executor prints rows itself. **Reason:** tests can compare values instead of text, the benchmark and any other caller can use the rows, and all display decisions (alignment, `(3 rows)`) stay in the REPL. `status` uses PostgreSQL-style command tags (`INSERT 1`, `DELETE 3`) because they say what happened in one short string.

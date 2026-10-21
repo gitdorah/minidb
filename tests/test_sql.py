@@ -17,15 +17,39 @@ Lexical rules chosen where the grammar is silent (each pinned by a test):
 - keywords are case-insensitive and reserved; identifiers keep their case;
 - an integer may start with "-" directly followed by a digit; it must fit in i64;
 - strings use single quotes; '' inside a string is one quote;
-- ";" is not part of the grammar (the REPL will strip a trailing one).
+- ";" is not part of the grammar (the REPL strips it).
 
 Positions in error messages are 1-based character positions.
+
+Executor rules (docs/design.md 8.2), each pinned by a test:
+- no WHERE, or WHERE on a non-key column, or "pk != v": full scan (+ filter);
+- "pk = v": index point lookup; "pk <, <=, >, >= v": index range scan;
+- every WHERE gives exactly the rows a brute-force filter in Python gives;
+- an unknown column, or comparing a column with a literal of the other type,
+  is an ExecutionError raised before anything is read or written;
+- a DELETE that removes many rows is one statement: one transaction in
+  auto-commit, all or nothing;
+- errors from the catalog, B+ Tree and transaction layer reach the caller
+  unchanged (same exception types as the Python API).
 """
 
 from __future__ import annotations
 
+import operator
+import random
+from pathlib import Path
+
 import pytest
 
+from minidb.btree import DuplicateKeyError, RowTooLargeError
+from minidb.catalog import (
+    Column,
+    InvalidRowError,
+    InvalidSchemaError,
+    TableExistsError,
+    TableNotFoundError,
+)
+from minidb.sql.executor import FULL_SCAN, INDEX_LOOKUP, INDEX_RANGE_SCAN, ExecutionError, execute
 from minidb.sql.parser import (
     Begin,
     ColumnDef,
@@ -39,6 +63,7 @@ from minidb.sql.parser import (
     parse,
 )
 from minidb.sql.tokenizer import SQLSyntaxError, Token, tokenize
+from minidb.txn import Database, TransactionError
 
 I64_MIN = -(2**63)
 I64_MAX = 2**63 - 1
@@ -305,3 +330,346 @@ def test_uncaught_error_prints_like_a_python_syntax_error() -> None:
     assert "\n             ^\n" in printed  # one caret, under F (Python indents the line by 4)
     assert "expected FROM, found identifier 'FORM' at position 10" in printed
     assert "no detail" not in printed
+
+
+# ===========================================================================
+# Executor (SQL text -> Database, end to end)
+# ===========================================================================
+
+# users(id INT PRIMARY KEY, name TEXT, age INT) with ids 1..40, inserted in a
+# shuffled order so the tree is built out of order and spans several leaves.
+NUM_USERS = 40
+USER_ROWS = [(i, f"user{i:02d}", i * 7 % 10) for i in range(1, NUM_USERS + 1)]
+USER_COLUMNS = ("id", "name", "age")
+
+OPS = {"=": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+def sql_literal(value: object) -> str:
+    if isinstance(value, int):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+@pytest.fixture
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / "sql.db"
+
+
+@pytest.fixture
+def db(db_path: Path):
+    database = Database(db_path)
+    yield database
+    database.close()
+
+
+@pytest.fixture
+def users(db: Database) -> Database:
+    execute(db, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT, age INT)")
+    rows = USER_ROWS[:]
+    random.Random(7).shuffle(rows)
+    execute(db, "BEGIN")
+    for row in rows:
+        execute(db, f"INSERT INTO users VALUES ({', '.join(sql_literal(v) for v in row)})")
+    execute(db, "COMMIT")
+    return db
+
+
+# -- CREATE TABLE / INSERT / SELECT -------------------------------------------
+
+
+def test_create_table(db: Database) -> None:
+    result = execute(db, "CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")
+    assert result.status == "CREATE TABLE"
+    assert result.columns == () and result.rows == ()
+    assert db.catalog.get("users").columns == (Column("id", "INT", True), Column("name", "TEXT", False))
+
+
+def test_insert_then_select(db: Database) -> None:
+    execute(db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")
+    assert execute(db, "INSERT INTO t VALUES (2, 'bob')").status == "INSERT 1"
+    execute(db, "INSERT INTO t VALUES (1, 'it''s')")
+    result = execute(db, "SELECT * FROM t")
+    assert result.columns == ("id", "name")
+    assert result.rows == ((1, "it's"), (2, "bob"))  # primary key order, not insert order
+    assert result.status == "SELECT 2"
+
+
+def test_select_from_empty_table(db: Database) -> None:
+    execute(db, "CREATE TABLE t (id INT PRIMARY KEY, name TEXT)")
+    for where in ("", "WHERE id = 1", "WHERE id > 0", "WHERE name = 'x'"):
+        result = execute(db, f"SELECT * FROM t {where}")
+        assert result.columns == ("id", "name")
+        assert result.rows == ()
+        assert result.status == "SELECT 0"
+
+
+def test_select_columns_in_requested_order(users: Database) -> None:
+    result = execute(users, "SELECT age, id FROM users WHERE id <= 2")
+    assert result.columns == ("age", "id")
+    assert result.rows == ((7, 1), (4, 2))
+
+
+def test_keywords_are_case_insensitive_end_to_end(users: Database) -> None:
+    assert execute(users, "select name from users where id = 3").rows == (("user03",),)
+
+
+def test_primary_key_need_not_be_the_first_column(db: Database) -> None:
+    execute(db, "CREATE TABLE t (name TEXT, id INT PRIMARY KEY)")
+    execute(db, "INSERT INTO t VALUES ('b', 2)")
+    execute(db, "INSERT INTO t VALUES ('a', 1)")
+    result = execute(db, "SELECT * FROM t WHERE id = 2")
+    assert result.plan.access == INDEX_LOOKUP
+    assert result.rows == (("b", 2),)
+    assert execute(db, "DELETE FROM t WHERE id = 1").status == "DELETE 1"
+    assert execute(db, "SELECT * FROM t").rows == (("b", 2),)
+
+
+def test_extreme_keys(db: Database) -> None:
+    execute(db, "CREATE TABLE t (id INT PRIMARY KEY)")
+    for key in (I64_MAX, 0, I64_MIN, -1):
+        execute(db, f"INSERT INTO t VALUES ({key})")
+    assert execute(db, "SELECT * FROM t").rows == ((I64_MIN,), (-1,), (0,), (I64_MAX,))
+    assert execute(db, f"SELECT * FROM t WHERE id >= {I64_MAX}").rows == ((I64_MAX,),)
+    assert execute(db, f"SELECT * FROM t WHERE id > {I64_MAX}").rows == ()
+    assert execute(db, f"SELECT * FROM t WHERE id = {I64_MIN}").rows == ((I64_MIN,),)
+    assert execute(db, "SELECT * FROM t WHERE id < -1").rows == ((I64_MIN,),)
+
+
+# -- WHERE: correctness of every operator on every kind of column -------------
+
+
+WHERE_CASES = (
+    [("id", v) for v in (0, 1, 2, 20, 39, 40, 41, -5)]  # below, at and above both ends
+    + [("age", v) for v in (0, 5, 9, 10)]
+    + [("name", v) for v in ("user00", "user01", "user20", "user40", "user99", "a", "z", "")]
+)
+
+
+@pytest.mark.parametrize("op", list(OPS))
+@pytest.mark.parametrize(("column", "value"), WHERE_CASES, ids=[f"{c}-{v}" for c, v in WHERE_CASES])
+def test_where_matches_brute_force(users: Database, column: str, value: object, op: str) -> None:
+    index = USER_COLUMNS.index(column)
+    expected = tuple(row for row in USER_ROWS if OPS[op](row[index], value))
+    result = execute(users, f"SELECT * FROM users WHERE {column} {op} {sql_literal(value)}")
+    assert result.rows == expected
+    assert result.status == f"SELECT {len(expected)}"
+
+
+def test_where_on_single_row_table(db: Database) -> None:
+    execute(db, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    execute(db, "INSERT INTO t VALUES (5, 'x')")
+    for op, value in [("=", 5), ("=", 4), ("<", 5), ("<=", 5), (">", 5), (">=", 5), ("!=", 5)]:
+        expected = ((5, "x"),) if OPS[op](5, value) else ()
+        assert execute(db, f"SELECT * FROM t WHERE id {op} {value}").rows == expected, op
+
+
+# -- Plan choice (docs/design.md 8.2) -----------------------------------------
+
+
+PLAN_CASES = [
+    ("", FULL_SCAN),
+    ("WHERE id = 5", INDEX_LOOKUP),
+    ("WHERE id < 5", INDEX_RANGE_SCAN),
+    ("WHERE id <= 5", INDEX_RANGE_SCAN),
+    ("WHERE id > 5", INDEX_RANGE_SCAN),
+    ("WHERE id >= 5", INDEX_RANGE_SCAN),
+    ("WHERE id != 5", FULL_SCAN),
+    ("WHERE name = 'user05'", FULL_SCAN),
+    ("WHERE age >= 3", FULL_SCAN),
+]
+
+
+@pytest.mark.parametrize(("where", "access"), PLAN_CASES, ids=[w or "no-where" for w, _ in PLAN_CASES])
+def test_plan_choice(users: Database, where: str, access: str) -> None:
+    assert execute(users, f"SELECT * FROM users {where}").plan.access == access
+
+
+def record_access_paths(monkeypatch) -> list[tuple]:
+    """Record every Database.get / Database.scan call the executor makes."""
+    calls: list[tuple] = []
+    real_get, real_scan = Database.get, Database.scan
+
+    def get(self, table, key):
+        calls.append(("get", key))
+        return real_get(self, table, key)
+
+    def scan(self, table, low=None, high=None, low_inclusive=True, high_inclusive=True):
+        calls.append(("scan", low, high, low_inclusive, high_inclusive))
+        return real_scan(self, table, low, high, low_inclusive, high_inclusive)
+
+    monkeypatch.setattr(Database, "get", get)
+    monkeypatch.setattr(Database, "scan", scan)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("where", "expected_call"),
+    [
+        ("id = 5", ("get", 5)),
+        ("id < 5", ("scan", None, 5, True, False)),
+        ("id <= 5", ("scan", None, 5, True, True)),
+        ("id > 5", ("scan", 5, None, False, True)),
+        ("id >= 5", ("scan", 5, None, True, True)),
+        ("id != 5", ("scan", None, None, True, True)),
+        ("name = 'user05'", ("scan", None, None, True, True)),
+    ],
+)
+def test_plan_uses_the_index_it_claims(users: Database, monkeypatch, where: str, expected_call: tuple) -> None:
+    """The plan label is not enough: an index plan must not read the whole table."""
+    calls = record_access_paths(monkeypatch)
+    execute(users, f"SELECT * FROM users WHERE {where}")
+    assert calls == [expected_call]
+
+
+# -- Errors -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "fragment"),
+    [
+        ("SELECT * FROM users WHERE id = 'abc'", "column 'id' is INT"),
+        ("SELECT * FROM users WHERE name = 5", "column 'name' is TEXT"),
+        ("SELECT * FROM users WHERE nope = 1", "no such column 'nope'"),
+        ("SELECT nope FROM users", "no such column 'nope'"),
+        ("SELECT id, nope FROM users", "no such column 'nope'"),
+        ("DELETE FROM users WHERE nope = 1", "no such column 'nope'"),
+        ("DELETE FROM users WHERE id = 'x'", "column 'id' is INT"),
+    ],
+)
+def test_semantic_errors(users: Database, sql: str, fragment: str) -> None:
+    with pytest.raises(ExecutionError) as excinfo:
+        execute(users, sql)
+    assert fragment in str(excinfo.value)
+    assert users.scan("users") == USER_ROWS  # nothing changed
+
+
+@pytest.mark.parametrize(
+    ("sql", "error"),
+    [
+        ("INSERT INTO users VALUES (1, 'dup', 0)", DuplicateKeyError),
+        ("INSERT INTO users VALUES (100, 'x')", InvalidRowError),
+        ("INSERT INTO users VALUES ('x', 'y', 1)", InvalidRowError),
+        ("INSERT INTO users VALUES (100, 5, 1)", InvalidRowError),
+        ("INSERT INTO users VALUES (100, '" + "x" * 300 + "', 1)", RowTooLargeError),
+        ("INSERT INTO nope VALUES (1)", TableNotFoundError),
+        ("SELECT * FROM nope", TableNotFoundError),
+        ("DELETE FROM nope", TableNotFoundError),
+        ("CREATE TABLE users (id INT PRIMARY KEY)", TableExistsError),
+        ("CREATE TABLE t (id INT)", InvalidSchemaError),
+        ("CREATE TABLE t (id TEXT PRIMARY KEY)", InvalidSchemaError),
+        ("CREATE TABLE t (a INT PRIMARY KEY, b INT PRIMARY KEY)", InvalidSchemaError),
+        ("CREATE TABLE t (a INT PRIMARY KEY, a TEXT)", InvalidSchemaError),
+        ("SELECT * FORM users", SQLSyntaxError),
+    ],
+)
+def test_errors_from_lower_layers_pass_through(users: Database, sql: str, error: type) -> None:
+    with pytest.raises(error):
+        execute(users, sql)
+    assert users.scan("users") == USER_ROWS
+    assert users.table_names() == ["users"]
+
+
+# -- DELETE -------------------------------------------------------------------
+
+
+def test_delete_by_primary_key(users: Database) -> None:
+    result = execute(users, "DELETE FROM users WHERE id = 5")
+    assert result.status == "DELETE 1"
+    assert result.plan.access == INDEX_LOOKUP
+    assert execute(users, "DELETE FROM users WHERE id = 5").status == "DELETE 0"
+    assert users.scan("users") == [row for row in USER_ROWS if row[0] != 5]
+
+
+@pytest.mark.parametrize("where", ["id < 10", "id >= 35", "id != 7", "age = 3", "name > 'user30'", "id = 99"])
+def test_delete_removes_exactly_what_select_returns(users: Database, where: str) -> None:
+    doomed = execute(users, f"SELECT * FROM users WHERE {where}").rows
+    result = execute(users, f"DELETE FROM users WHERE {where}")
+    assert result.status == f"DELETE {len(doomed)}"
+    assert users.scan("users") == [row for row in USER_ROWS if row not in doomed]
+    users.check_invariants()
+
+
+def test_delete_without_where_empties_the_table(users: Database, db_path: Path) -> None:
+    assert execute(users, "DELETE FROM users").status == f"DELETE {NUM_USERS}"
+    assert execute(users, "SELECT * FROM users").rows == ()
+    users.check_invariants()
+    execute(users, "INSERT INTO users VALUES (1, 'again', 1)")  # table still usable
+    assert execute(users, "SELECT * FROM users").rows == ((1, "again", 1),)
+
+
+def test_multi_row_delete_is_one_transaction(users: Database, monkeypatch) -> None:
+    import minidb.txn
+
+    commits = []
+    real_commit = minidb.txn.wal_commit
+    monkeypatch.setattr(minidb.txn, "wal_commit", lambda p, w, t: (commits.append(t), real_commit(p, w, t)))
+    assert execute(users, "DELETE FROM users WHERE age < 5").status == "DELETE 20"
+    assert len(commits) == 1
+
+
+# -- Transactions through SQL -------------------------------------------------
+
+
+def test_commit_through_sql_persists(db: Database, db_path: Path) -> None:
+    execute(db, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    assert execute(db, "BEGIN").status == "BEGIN"
+    execute(db, "INSERT INTO t VALUES (1, 'a')")
+    execute(db, "INSERT INTO t VALUES (2, 'b')")
+    assert execute(db, "COMMIT").status == "COMMIT"
+    db.close()
+    with Database(db_path) as reopened:
+        assert execute(reopened, "SELECT * FROM t").rows == ((1, "a"), (2, "b"))
+
+
+def test_rollback_through_sql_discards_everything(users: Database) -> None:
+    execute(users, "BEGIN")
+    execute(users, "INSERT INTO users VALUES (100, 'x', 0)")
+    execute(users, "DELETE FROM users WHERE id < 30")
+    execute(users, "CREATE TABLE t2 (id INT PRIMARY KEY)")
+    assert execute(users, "SELECT id FROM users WHERE id >= 39").rows == ((39,), (40,), (100,))  # own writes
+    assert execute(users, "ROLLBACK").status == "ROLLBACK"
+    assert users.scan("users") == USER_ROWS
+    assert users.table_names() == ["users"]
+    users.check_invariants()
+
+
+def test_transaction_misuse_through_sql(db: Database) -> None:
+    with pytest.raises(TransactionError):
+        execute(db, "COMMIT")
+    with pytest.raises(TransactionError):
+        execute(db, "ROLLBACK")
+    execute(db, "BEGIN")
+    with pytest.raises(TransactionError):
+        execute(db, "BEGIN")
+    assert db.in_transaction
+
+
+def test_failed_statement_inside_transaction_keeps_it_open(users: Database) -> None:
+    execute(users, "BEGIN")
+    execute(users, "INSERT INTO users VALUES (100, 'x', 0)")
+    with pytest.raises(DuplicateKeyError):
+        execute(users, "INSERT INTO users VALUES (1, 'dup', 0)")
+    with pytest.raises(ExecutionError):
+        execute(users, "SELECT nope FROM users")
+    assert users.in_transaction
+    execute(users, "COMMIT")
+    assert execute(users, "SELECT name FROM users WHERE id = 100").rows == (("x",),)
+
+
+# -- Persistence --------------------------------------------------------------
+
+
+def test_data_written_through_sql_survives_reopen(db: Database, db_path: Path) -> None:
+    execute(db, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)")
+    execute(db, "BEGIN")
+    for i in range(300):
+        execute(db, f"INSERT INTO t VALUES ({i}, 'v{i}')")
+    execute(db, "COMMIT")
+    execute(db, "DELETE FROM t WHERE id >= 100")
+    db.close()
+    with Database(db_path) as reopened:
+        result = execute(reopened, "SELECT * FROM t WHERE id > 90")
+        assert result.rows == tuple((i, f"v{i}") for i in range(91, 100))
+        assert execute(reopened, "SELECT * FROM t").status == "SELECT 100"
+        reopened.check_invariants()

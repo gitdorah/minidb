@@ -329,6 +329,93 @@ def test_failure_after_changes_in_auto_commit_undoes_statement(db: Database, db_
 
 
 # ---------------------------------------------------------------------------
+# delete_many: one statement that removes many rows (SQL DELETE ... WHERE)
+# ---------------------------------------------------------------------------
+
+
+def fail_on_nth_delete(monkeypatch, n: int) -> None:
+    """Make the nth B+ Tree delete fail, after the first n - 1 have changed pages."""
+    real_delete = BTree.delete
+    calls = 0
+
+    def flaky_delete(self, key):
+        nonlocal calls
+        calls += 1
+        if calls == n:
+            raise InjectedFailure("disk full (simulated)")
+        real_delete(self, key)
+
+    monkeypatch.setattr(BTree, "delete", flaky_delete)
+
+
+def test_delete_many_returns_number_of_rows_removed(db: Database) -> None:
+    for i in range(10):
+        db.insert("users", user(i))
+    assert db.delete_many("users", [2, 3, 4, 99]) == 3  # 99 does not exist
+    assert all_rows(db) == [user(i) for i in (0, 1, 5, 6, 7, 8, 9)]
+
+
+def test_delete_many_with_no_keys_writes_nothing(db: Database, db_path: Path) -> None:
+    db.insert("users", user(1))
+    db_bytes = db_path.read_bytes()
+    assert db.delete_many("users", []) == 0
+    assert db_path.read_bytes() == db_bytes
+
+
+def test_delete_many_is_one_auto_commit_transaction(db: Database, db_path: Path, monkeypatch) -> None:
+    for i in range(ROWS_TO_SPLIT_ROOT):
+        db.insert("users", user(i))
+
+    import minidb.txn
+
+    commits = []
+    real_commit = minidb.txn.wal_commit
+
+    def counting_commit(pager, wal, txn_id):
+        commits.append(txn_id)
+        real_commit(pager, wal, txn_id)
+
+    monkeypatch.setattr(minidb.txn, "wal_commit", counting_commit)
+    assert db.delete_many("users", range(ROWS_TO_SPLIT_ROOT)) == ROWS_TO_SPLIT_ROOT
+    assert len(commits) == 1  # not one commit per row
+    monkeypatch.undo()
+
+    db = reopen(db, db_path)
+    assert all_rows(db) == []
+    db.check_invariants()
+    db.close()
+
+
+def test_delete_many_failing_part_way_in_auto_commit_deletes_nothing(
+    db: Database, db_path: Path, monkeypatch
+) -> None:
+    for i in range(20):
+        db.insert("users", user(i))
+    fail_on_nth_delete(monkeypatch, 5)  # 4 rows already gone from the pages
+    with pytest.raises(InjectedFailure):
+        db.delete_many("users", range(20))
+    monkeypatch.undo()
+    assert all_rows(db) == [user(i) for i in range(20)]
+    db = reopen(db, db_path)
+    assert all_rows(db) == [user(i) for i in range(20)]
+    db.check_invariants()
+    db.close()
+
+
+def test_delete_many_failing_part_way_in_transaction_aborts_it(db: Database, monkeypatch) -> None:
+    for i in range(20):
+        db.insert("users", user(i))
+    db.begin()
+    db.insert("users", user(100))
+    fail_on_nth_delete(monkeypatch, 3)
+    with pytest.raises(TransactionAbortedError):
+        db.delete_many("users", range(20))
+    monkeypatch.undo()
+    assert not db.in_transaction
+    assert all_rows(db) == [user(i) for i in range(20)]  # user 100 rolled back too
+
+
+# ---------------------------------------------------------------------------
 # Table operations
 # ---------------------------------------------------------------------------
 

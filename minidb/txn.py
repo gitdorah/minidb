@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Callable, Sequence, TypeVar
+from typing import Callable, Iterable, Sequence, TypeVar
 
 from minidb.btree import BTree, KeyNotFoundError
 from minidb.catalog import Catalog, Column, TableSchema
@@ -174,6 +174,32 @@ class Database:
                 return False
             self._record_root_change(schema, tree)
             return True
+
+        return self._run(statement)
+
+    def delete_many(self, table: str, keys: Iterable[int]) -> int:
+        """Delete the rows with these primary keys as ONE statement. Returns how many existed.
+
+        SQL ``DELETE ... WHERE`` can match many rows. Calling delete() once
+        per key would make each row its own auto-commit transaction, so a
+        failure half-way would leave half the rows deleted, and every row
+        would pay for a commit. Here the whole batch runs under one _run():
+        one commit in auto-commit mode, all or nothing on failure.
+        """
+        keys = list(keys)  # the caller usually got them from a scan; never iterate a live tree
+
+        def statement() -> int:
+            schema = self.catalog.get(table)
+            tree = self._tree(schema)  # follows its own root through every delete
+            deleted = 0
+            for key in keys:
+                try:
+                    tree.delete(key)
+                except KeyNotFoundError:
+                    continue
+                deleted += 1
+            self._record_root_change(schema, tree)  # once, for the final root
+            return deleted
 
         return self._run(statement)
 

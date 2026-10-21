@@ -630,8 +630,7 @@ would dominate everything else.
 Code: `minidb/catalog.py`, `minidb/txn.py`. Tests: `tests/test_catalog.py`, `tests/test_txn.py`.
 
 - `begin()` starts a transaction; `commit()` runs the protocol in 6.3; `rollback()` discards the dirty pages.
-  (There is no SQL `BEGIN`/`COMMIT`/`ROLLBACK` execution yet: the parser produces those AST nodes, but the
-  executor that would call these methods is not built.)
+  The SQL statements `BEGIN`, `COMMIT` and `ROLLBACK` call exactly these methods (8.2).
 - Operations outside an explicit transaction run in **auto-commit** mode (one statement = one transaction).
 - Single writer: no locking is needed, or done.
 
@@ -668,9 +667,17 @@ transaction, so the table tree, its catalog entry and the header commit or roll 
 ### 7.2 Database and transactions (as built)
 
 `Database(path)` runs recovery (`open_with_recovery`), loads the catalog, and offers `begin`, `commit`,
-`rollback`, `in_transaction`, `create_table`, `insert`, `delete` (returns whether a row was removed), `get`,
-`scan` (returns a list), `table_names`, `check_invariants`, `close` and use as a context manager. Every table
-operation builds a fresh `BTree` from the catalog entry, so no object can keep a stale root after a rollback.
+`rollback`, `in_transaction`, `create_table`, `insert`, `delete` (returns whether a row was removed),
+`delete_many` (see below), `get`, `scan` (returns a list), `table_names`, `check_invariants`, `close` and use as a
+context manager. Every statement builds a fresh `BTree` from the catalog entry, so no object can keep a stale root
+after a rollback.
+
+`delete_many(table, keys)` deletes many rows as **one statement** and returns how many existed. It exists for SQL
+`DELETE ... WHERE`, which can match many rows: calling `delete()` once per key would make every row its own
+auto-commit transaction, so a failure half-way would leave half the rows deleted, and every row would pay for a
+commit. Under one statement the batch gets one commit in auto-commit mode and the usual all-or-nothing rules
+below. One `BTree` object follows its own root through all the deletes, and the catalog is updated once at the
+end if the root moved.
 
 - **COMMIT** = `wal.commit(pager, wal, txn_id)`. Txn ids come from a per-process counter starting at 1; that is
   enough because the WAL is empty after recovery.
@@ -775,16 +782,70 @@ picks the select list; an optional part starts with a token that cannot appear i
 begin with the same token, so the parser never needs to backtrack or peek further. Reserving keywords helps:
 because `WHERE` can never be an identifier, `FROM t WHERE ...` cannot be ambiguous.
 
-### 8.2 Execution strategy (planned, not built)
+### 8.2 Execution strategy (as built)
 
-`minidb/sql/executor.py` is still an empty module. The plan, unchanged from the proposal:
+Code: `minidb/sql/executor.py`. Tests: `tests/test_sql.py` (executor section).
 
-| WHERE clause | Plan |
+`execute(db, sql)` parses one statement and runs it against a `Database`; it returns a `Result(status, columns,
+rows, plan)`. `status` is a short tag in the style of PostgreSQL's: `CREATE TABLE`, `INSERT 1`, `SELECT 3`,
+`DELETE 2`, `BEGIN`, `COMMIT`, `ROLLBACK`. The executor never touches pages or the WAL: every statement becomes
+one `Database` call, so the transaction rules of 7.2 (auto-commit, abort on a half-done statement) apply to SQL
+unchanged.
+
+| Statement | Database call |
 |---|---|
-| none | full scan (walk leaf chain) |
-| `pk = value` | index point lookup |
-| `pk <, <=, >, >= value` | index range scan |
-| anything else (non-key column, `!=`) | full scan with filter |
+| `CREATE TABLE` | `create_table` (the catalog checks every schema rule) |
+| `INSERT` | `insert` (`encode_row` checks the value count and types) |
+| `SELECT` | choose a plan (table below), fetch full rows, then keep the requested columns |
+| `DELETE` | same plan as `SELECT`, collect the matching primary keys, then `delete_many` (one statement) |
+| `BEGIN` / `COMMIT` / `ROLLBACK` | `begin` / `commit` / `rollback` |
+
+The plan, unchanged from the proposal:
+
+| WHERE clause | Plan | Database call |
+|---|---|---|
+| none | `FULL SCAN` (walk the leaf chain) | `scan(table)` |
+| `pk = v` | `INDEX LOOKUP` | `get(table, v)` |
+| `pk < v`, `pk <= v` | `INDEX RANGE SCAN` | `scan(table, high=v, high_inclusive=<is it <=>)` |
+| `pk > v`, `pk >= v` | `INDEX RANGE SCAN` | `scan(table, low=v, low_inclusive=<is it >=>)` |
+| `pk != v`, or any non-key column | `FULL SCAN` with a filter | `scan(table)` + a Python comparison on each row |
+
+**Checks before any I/O** (`ExecutionError`): every column named in the select list or the `WHERE` clause must
+exist, and the literal in `WHERE` must have the column's type (`id = 'abc'` and `name = 5` are rejected).
+Comparing an `INT` with a `TEXT` would otherwise raise a `TypeError` in the middle of a scan (for `<`, `>`) or
+silently match nothing (for `=`). Every other error comes from the layer that owns the rule and keeps its own
+type: `TableNotFoundError`, `TableExistsError`, `InvalidSchemaError`, `InvalidRowError`, `DuplicateKeyError`,
+`RowTooLargeError`, `TransactionError`, `SQLSyntaxError`.
+
+**Comparison semantics.** `INT` compares numerically. `TEXT` compares with Python's string ordering, which is by
+Unicode code point (so `'Z' < 'a'`, and there is no collation or case folding). Results always come back in
+primary-key order, because every plan reads leaves left to right.
+
+**Why `DELETE` collects keys first.** Deleting while walking the leaf chain would change (merge, borrow) the very
+leaves the walk is on. `Database.scan` already returns a list, so the executor reads all matching keys, then hands
+them to `delete_many`.
+
+**Worked example.** `users(id INT PRIMARY KEY, name TEXT, age INT)` with ids 1 to 40 inserted in order. At order 16
+this is a two-level tree (printed from the real database):
+
+```
+                       root (page 4): [ 9 | 17 | 25 | 33 ]
+            /            |            |             |            \
+  leaf 1: 1..8   leaf 3: 9..16   leaf 5: 17..24   leaf 6: 25..32   leaf 7: 33..40
+      ---->           ---->            ---->           ---->            (leaf chain)
+```
+
+| Statement | Plan chosen | Pages read | Result |
+|---|---|---|---|
+| `SELECT * FROM users WHERE id = 7` | `INDEX LOOKUP ... (id = 7)` | root, leaf 1 | `SELECT 1` |
+| `SELECT name FROM users WHERE id > 37` | `INDEX RANGE SCAN ... (id > 37)` | root, leaf 7 (start after 37, run to the end) | `SELECT 3`: user38, user39, user40 |
+| `SELECT id, name FROM users WHERE age = 3` | `FULL SCAN on users, filter (age = 3)` | root, then all 5 leaves | `SELECT 4`: ids 9, 19, 29, 39 |
+| `DELETE FROM users WHERE id >= 38` | `INDEX RANGE SCAN ... (id >= 38)` | as for a range scan, then 3 deletes in one commit | `DELETE 3` |
+
+The tests prove that the plan label is not just a label: a spy on `Database.get` and `Database.scan` checks that
+`id = 5` makes exactly one `get(5)` call and that `id > 5` makes one `scan(low=5, low_inclusive=False)` call, never
+a full scan. Every operator on every column type is checked against a brute-force filter in Python, at both ends
+of the key range, below and above them, on an empty table and on a one-row table.
 
 **Why this is a (very small) query optimizer.** A query optimizer chooses, for one query, which of several
 equivalent ways of computing the answer is cheapest. Here every query has at most two candidate plans (use the
