@@ -122,16 +122,23 @@ class Database:
         self.catalog.reload()
 
     def _run(self, statement: Callable[[], T]) -> T:
-        """Run one statement under the transaction rules in the module docstring."""
+        """Run one statement under the transaction rules in the module docstring.
+
+        BaseException, not Exception: KeyboardInterrupt (Ctrl-C) is not an
+        Exception, and an interrupted statement must not leave its dirty
+        pages behind for the next commit to make durable.
+        """
         if self._in_transaction:
             writes_before = self.pager.write_count
             try:
                 return statement()
-            except Exception as exc:
+            except BaseException as exc:
                 if self.pager.write_count == writes_before:
                     raise  # nothing changed: the transaction is still intact
                 self._discard()
                 self._in_transaction = False
+                if not isinstance(exc, Exception):
+                    raise  # keep KeyboardInterrupt meaning "interrupted", after cleaning up
                 raise TransactionAbortedError(
                     f"statement failed after changing pages, transaction rolled back: {exc}"
                 ) from exc
@@ -141,7 +148,7 @@ class Database:
             result = statement()
             self._make_durable()
             return result
-        except Exception:
+        except BaseException:
             self._discard()
             raise
 

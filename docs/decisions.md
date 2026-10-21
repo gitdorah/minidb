@@ -124,3 +124,12 @@ Format: `## YYYY-MM-DD: <decision>` then **Alternatives:** ... **Reason:** ...
 
 ## 2026-10-21: The executor returns a `Result`; the REPL formats it
 **Alternatives:** the executor prints rows itself. **Reason:** tests can compare values instead of text, the benchmark and any other caller can use the rows, and all display decisions (alignment, `(3 rows)`) stay in the REPL. `status` uses PostgreSQL-style command tags (`INSERT 1`, `DELETE 3`) because they say what happened in one short string.
+
+## 2026-10-21: REPL statement handling: `;` ends a statement, an unfinished one at end of input is an error
+**Alternatives:** one statement per line (no `;`); run whatever is left at end of input. **Reason:** `;` lets a statement span lines and several share a line, the same convention as sqlite3 and psql, and keeps the parser free of terminators (2026-10-13 decision). Running a half-typed statement on Ctrl-D would be surprising (for example `DELETE FROM t` before the `WHERE` was typed), so it is reported instead. The splitter tracks only "inside a quote or not", which is enough for the tokenizer's string rules.
+
+## 2026-10-21: REPL extras: `minidb*>` prompt inside a transaction, dot commands, exit status for scripts
+**Alternatives:** a bare prompt; no meta commands; always exit 0. **Reason:** each costs a few lines and helps explain the engine during a demo: the `*` makes "am I inside BEGIN?" visible, `.schema` shows what the catalog stored, and a non-zero exit status lets a piped script be checked. Kept to `.help`, `.tables`, `.schema`, `.quit`/`.exit`. REPL tests live in a new `tests/test_repl.py` (not in the CLAUDE.md layout), for the same reason `test_catalog.py` was added: one test file per module.
+
+## 2026-10-21: `Database._run` cleans up on `BaseException`, and re-raises Ctrl-C as itself
+**Alternatives:** leave `except Exception` and have the REPL roll back after an interrupt; turn `KeyboardInterrupt` into `TransactionAbortedError` like other failures. **Reason:** the leak (bug log: "Ctrl-C in the middle of a statement...") is in `Database`, so any caller, not just the REPL, would hit it. Converting the interrupt into an ordinary exception would hide it from Python programs that rely on Ctrl-C stopping them, so it is re-raised unchanged after the cleanup.

@@ -456,3 +456,45 @@ def test_table_tree_is_a_normal_btree(db: Database) -> None:
     schema = db.catalog.get("users")
     tree = BTree(db.pager, schema.root_page_id)
     assert schema.decode_row(tree.search(7)) == user(7)
+
+
+# ---------------------------------------------------------------------------
+# Interrupts (Ctrl-C) in the middle of a statement
+# ---------------------------------------------------------------------------
+
+
+def interrupt_after_insert(monkeypatch) -> None:
+    """The next B+ Tree insert changes its pages, then KeyboardInterrupt arrives."""
+    real_insert = BTree.insert
+
+    def insert_then_interrupt(self, key, value):
+        real_insert(self, key, value)
+        monkeypatch.setattr(BTree, "insert", real_insert)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(BTree, "insert", insert_then_interrupt)
+
+
+def test_interrupted_auto_commit_statement_is_not_committed_by_the_next_one(
+    db: Database, db_path: Path, monkeypatch
+) -> None:
+    """KeyboardInterrupt is not an Exception. If only Exception is caught, the
+    interrupted statement's dirty pages stay in the cache and the next
+    statement's commit makes them durable."""
+    interrupt_after_insert(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        db.insert("users", user(1))
+    db.insert("users", user(2))
+    db = reopen(db, db_path)
+    assert all_rows(db) == [user(2)]
+    db.close()
+
+
+def test_interrupted_statement_in_transaction_rolls_it_back(db: Database, monkeypatch) -> None:
+    db.begin()
+    db.insert("users", user(1))
+    interrupt_after_insert(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):  # not turned into TransactionAbortedError
+        db.insert("users", user(2))
+    assert not db.in_transaction
+    assert all_rows(db) == []

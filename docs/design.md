@@ -857,6 +857,55 @@ optimizer does the same thing at a much larger scale: it enumerates many plans (
 algorithms) and picks one using cost estimates built from statistics about the data. Experiment 1 shows what is
 at stake even in this tiny version: at 100,000 rows the index plan is about 8,400 times faster.
 
+### 8.3 REPL (as built)
+
+Code: `minidb/__main__.py`. Tests: `tests/test_repl.py`. Run: `python -m minidb mydb.db`.
+
+The REPL owns only user interaction; it calls `execute()` and prints the `Result`.
+
+```
+MiniDB on mydb.db. Type .help for help, .quit to leave.
+minidb> CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+CREATE TABLE
+minidb> BEGIN;
+BEGIN
+minidb*> INSERT INTO users VALUES (1, 'alice');
+INSERT 1
+minidb*> SELECT *
+   ...> FROM users;
+id | name
+---+------
+ 1 | alice
+(1 row)
+minidb*> SELECT * FORM users;
+Error: expected FROM, found identifier 'FORM' at position 10
+  SELECT * FORM users
+           ^
+minidb*> ^D
+Open transaction rolled back (no COMMIT before exit).
+```
+
+- **Statement boundaries.** Input is collected until a `;` outside a quoted string; the `;` is stripped and the
+  statement goes to the parser. A statement can span lines (the prompt becomes `...>`), and several statements
+  can share a line. The splitter only tracks "inside a string or not": a doubled quote `''` flips that state twice,
+  so it needs no special case.
+- **Prompts.** `minidb>` normally, `minidb*>` inside `BEGIN ... COMMIT` (like psql's `*`), `...>` while a statement
+  is unfinished.
+- **Output.** `SELECT` prints an aligned table with numbers right-aligned and a row count; every other statement
+  prints its status tag (`INSERT 1`, `DELETE 3`).
+- **Errors** are printed as `Error: <message>` on standard error, and the loop goes on. Inside a transaction, the
+  rules of 7.2 decide whether the transaction survives the error; the prompt shows which happened.
+- **Ctrl-C** while typing drops the unfinished statement. During a statement it interrupts it: `Database` discards
+  the statement's pages (and, inside `BEGIN`, the whole transaction if the statement had changed any), and the
+  REPL says which of the two happened.
+- **Ctrl-D / `.quit` / `.exit`** end the session. An open transaction is rolled back, with a message. An
+  unfinished statement (no `;`) is reported, not run.
+- **Dot commands** (only at the start of a statement): `.help`, `.tables`, `.schema [table]` (prints
+  `CREATE TABLE` statements rebuilt from the catalog).
+- **Scripts.** When standard input is not a terminal (`python -m minidb mydb.db < script.sql`) there is no
+  banner and no prompt, and the exit status is 1 if any statement failed.
+- **Opening** goes through `Database(path)`, so crash recovery runs before the first prompt.
+
 ---
 
 ## 9. Benchmarks
