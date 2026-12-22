@@ -1,13 +1,11 @@
 # MiniDB Design Document
 
 > **Status.** This document describes MiniDB as built, as of 2026-10-21. Where the code differs from the
-> original proposal, section 1.1 says how and why. Every MVP item is built; of the stretch goals, only `EXPLAIN`
-> is.
+> original proposal, section 1.1 says how and why. Every item in the core scope (MVP) is
+> built; of the stretch goals, only `EXPLAIN` is.
 
-- **Author:** Siddhesh K
-- **Course:** CECS202 Database Management Systems (Fast Learner Assignment)
-- **Date:** 14/10/26
-- **Repo:** local git repository (no remote configured yet)
+- **Author:** Siddhesh Khanolkar
+- **Repo:** <https://github.com/gitdorah/minidb>
 
 ---
 
@@ -100,25 +98,27 @@ of this document. Every difference, with the reason (details in `decisions.md`):
 
 ---
 
-## 2. Mapping to the course syllabus
+## 2. Concepts covered
 
-| Syllabus module | Concept | Where it appears in MiniDB |
-|---|---|---|
-| Module 2 (SQL) | DDL, DML, SELECT with conditions | `sql/tokenizer.py`, `sql/parser.py`, `sql/executor.py`, the REPL (mini SQL subset) |
-| Module 4 (Database Design) | Keys, schemas | `catalog.py`, primary key requirement |
-| Module 5 (Transactions) | Atomicity, durability, recovery | `wal.py`, `txn.py`, crash test |
-| Module 6 (Query Processing) | Index vs full scan, query plans | `sql/executor.py` (plan choice), `EXPLAIN`, benchmarks (experiment 1) |
-| **Beyond the syllabus** | Page layout, B+ Tree implementation, write-ahead logging, fsync semantics, crash injection | `pager.py`, `btree.py`, `wal.py`, `failpoints.py` |
+| Concept | Where it appears in MiniDB |
+|---|---|
+| SQL: DDL, DML, `SELECT` with conditions | `sql/tokenizer.py`, `sql/parser.py`, `sql/executor.py`, the REPL |
+| Keys and schemas | `catalog.py`, the primary key requirement |
+| Page layout and file I/O | `pager.py` |
+| B+ Tree indexing | `btree.py` |
+| Atomicity, durability and recovery | `wal.py`, `txn.py`, the crash harness |
+| Access paths and query plans | `sql/executor.py`, `EXPLAIN`, benchmarks (experiment 1) |
+| Crash injection | `failpoints.py`, `tests/crash/crash_test.py` |
 
-How each beyond-syllabus topic extends the course material:
+Where building an engine goes further than the usual textbook picture:
 - **Page layout** turns "a table is stored in a file" into byte offsets: a fixed-size page, a header page, and
   struct-packed node layouts. It explains why the unit of I/O is a page, not a row.
-- **B+ Tree implementation** goes from the lecture picture of an index to the split, borrow and merge cases a
-  real tree must handle, and to checking its invariants mechanically.
-- **Write-ahead logging** makes the textbook rule "log before data" concrete: the exact order of appends, fsyncs
-  and page writes, and a recovery procedure that only trusts a CRC-valid prefix of the log.
-- **fsync semantics** adds the OS layer the course treats as a given: `write()` only reaches the OS cache, and
-  durability depends on forcing it out.
+- **The B+ Tree** needs the split, borrow and merge cases that diagrams skip, and invariants that can be checked
+  mechanically.
+- **Write-ahead logging** makes the rule "log before data" concrete: the exact order of appends, fsyncs and page
+  writes, and a recovery procedure that only trusts a CRC-valid prefix of the log.
+- **fsync** adds the OS layer that is often taken for granted: `write()` only reaches the OS cache, and durability
+  depends on forcing it out.
 - **Crash injection** turns the recovery argument into an experiment: kill the process at each step of the
   commit protocol and check the outcome against the expected one.
 
@@ -1191,6 +1191,5 @@ design.
 
 ## Appendix B: References
 
-- Course textbook chapters on indexing, transactions and recovery (Korth et al., Database System Concepts)
+- Silberschatz, Korth and Sudarshan, *Database System Concepts*: indexing, transactions and recovery
 - SQLite file format and WAL documentation
-- TODO (author): add anything else you actually read.

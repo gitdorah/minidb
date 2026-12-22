@@ -1,20 +1,32 @@
 # MiniDB
 
-A small, educational, disk-based database engine in pure Python: a B+ Tree index over 4 KB pages, a
-write-ahead log with crash recovery, transactions, a mini SQL dialect and an interactive shell.
-Built for CECS202 Database Management Systems (Fast Learner Assignment) to answer one question
-concretely: *what is the minimum machinery a database needs to store data in pages, find it through an
-index, and keep committed data correct across crashes, and what does each piece cost?*
+[![Tests](https://github.com/gitdorah/minidb/actions/workflows/tests.yml/badge.svg)](https://github.com/gitdorah/minidb/actions/workflows/tests.yml)
 
-The engine uses the Python standard library only. Every component is small enough to read in one
-sitting, tested on its own, and the crash guarantees are checked by actually killing the process.
+A disk-based SQL database engine written from scratch in Python, using only the standard library. It stores
+rows in a B+ Tree over 4 KB pages, and uses a write-ahead log to keep committed data safe when the process dies
+mid-write.
 
-## Quick start
+- **Crash recovery, tested by crashing it.** A harness kills the process at five exact points in the commit
+  protocol, and at random moments with `SIGKILL`, then checks that no committed data was lost and no partial
+  transaction survived.
+- **A real index.** At 100,000 rows, a primary-key lookup is about 8,400x faster than a full scan.
+- **Transactions and SQL.** `BEGIN` / `COMMIT` / `ROLLBACK`, a hand-written tokenizer and parser, `EXPLAIN`, and
+  an interactive shell.
+- **592 tests** covering every layer, from page layout to the shell.
 
-Python 3.10+. Nothing to install to run it; `pytest` for the tests, `matplotlib` for the benchmark charts.
+![Point lookup: the full scan slows down as the table grows, the index barely changes](docs/img/exp1_point_lookup.png)
 
-```
-python -m minidb mydb.db        # creates mydb.db and mydb.wal if they do not exist
+I built MiniDB to answer one question: what is the minimum machinery a database needs to store data, find it
+quickly and survive a crash, and what does each piece cost? It favours readable code over speed.
+
+## Try it
+
+You need Python 3.10 or newer, and nothing else.
+
+```bash
+git clone https://github.com/gitdorah/minidb.git
+cd minidb
+python -m minidb demo.db
 ```
 
 ```
@@ -64,79 +76,123 @@ carol
 minidb> .quit
 ```
 
-End each statement with `;` (a statement may span lines). `minidb*>` means a transaction is open.
-`.help`, `.tables`, `.schema [table]` and `.quit` are shell commands. Piped input works too:
-`python -m minidb mydb.db < script.sql` (exit status 1 if any statement failed).
+`minidb*>` means a transaction is open. Type `.help` to see the shell commands. You can also pipe in a script:
+`python -m minidb demo.db < script.sql`.
+
+## Crash it yourself
+
+Setting `MINIDB_FAILPOINT` makes the process die at an exact step of a commit. These commands (macOS or Linux)
+continue from the session above.
+
+**Die after the log is safely on disk, but before the database file is updated:**
+
+```bash
+echo "INSERT INTO users VALUES (4, 'dave', 40);" | MINIDB_FAILPOINT=after_wal_fsync python -m minidb demo.db
+echo "SELECT * FROM users WHERE id = 4;" | python -m minidb demo.db
+```
+
+Dave is there. Reopening the database replayed the insert from the log.
+
+**Die before anything is logged:**
+
+```bash
+echo "INSERT INTO users VALUES (5, 'erin', 50);" | MINIDB_FAILPOINT=before_wal_write python -m minidb demo.db
+echo "SELECT * FROM users WHERE id = 5;" | python -m minidb demo.db
+```
+
+Erin is not, which is correct: that insert never committed.
+
+## How it works
+
+```
+SQL text
+   |
+tokenizer -> parser -> executor     choose an index lookup, range scan or full scan
+   |
+Database + catalog                  transactions, table schemas
+   |
+B+ Tree                             rows sorted by primary key, one tree per table
+   |
+pager  +  write-ahead log           4 KB pages, page cache  |  commit and recovery
+   |            |
+demo.db      demo.wal
+```
+
+A commit happens in this order:
+
+1. Append a full copy of every changed page to the log, followed by a `COMMIT` record.
+2. `fsync` the log. **The transaction is now durable.**
+3. Write the pages to the database file and `fsync` it.
+4. Empty the log.
+
+A crash before step 2 finishes loses only a transaction that was never reported as committed. A crash after it is
+repaired the next time the database is opened, by replaying the log. Changed pages never reach the database file
+before commit, so rollback just forgets them and no undo log is needed. The cost is that a transaction must fit in
+memory.
+
+## Performance
+
+Median of 5 runs on an Apple silicon Mac with a warm cache. Reads use a table of 100,000 rows.
+
+| Operation | MiniDB | SQLite |
+|---|---|---|
+| Primary-key lookup | 6.8 µs | 1.7 µs |
+| Lookup by a column with no index | 57 ms | 2.2 ms |
+| Range scan, 100 rows | 66 µs | 26 µs |
+| Inserts, one commit per row | 11,600 rows/s | 31,100 rows/s |
+| Inserts, 1,000 rows per commit | 107,000 rows/s | 1.4M rows/s |
+
+SQLite is about 2.5x to 25x faster here, as you would expect from mature C code. The useful part is the shape of
+the results: index lookups barely slow down as the table grows, and batching commits makes inserts about 9x
+faster. The benchmarks call the storage API directly; going through SQL adds about 11 µs per statement. See the
+[method and all the charts](docs/design.md#9-benchmarks).
 
 ## What it supports
 
-| Area | As built |
+| Area | Supported |
 |---|---|
-| SQL | `CREATE TABLE`, `INSERT`, `SELECT cols FROM t [WHERE col op value]`, `DELETE FROM t [WHERE ...]`, `BEGIN`, `COMMIT`, `ROLLBACK`, `EXPLAIN SELECT/DELETE`. Operators `= != < <= > >=`, one condition per `WHERE`. |
-| Types | `INT` (64-bit) and `TEXT`; exactly one `INT PRIMARY KEY` per table; no NULLs; rows up to 256 bytes. |
-| Query plans | `pk = v`: index lookup. `pk <, <=, >, >= v`: index range scan. Anything else: full scan with a filter. |
-| Storage | One `.db` file of 4096-byte pages; one B+ Tree per table, keyed by the primary key; the catalog is a B+ Tree too. |
-| Durability | No-steal, redo-only WAL of full page images. `COMMIT` returns after the WAL is fsynced; recovery runs on every open. |
-| Transactions | Explicit `BEGIN ... COMMIT/ROLLBACK`, otherwise every statement auto-commits. Single process, single writer. |
+| Statements | `CREATE TABLE`, `INSERT`, `SELECT`, `DELETE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `EXPLAIN` |
+| Conditions | One per `WHERE`, using `=`, `!=`, `<`, `<=`, `>` or `>=` |
+| Types | `INT` (64-bit) and `TEXT`, with one `INT PRIMARY KEY` per table |
+| Query plans | Index lookup or range scan on the primary key, otherwise a full scan |
 
-## Commands
+**Main limitations**
 
-```
-pytest -q                                    # all tests (592)
-python -m minidb mydb.db                     # the SQL shell
-python tests/crash/crash_test.py --runs 200  # kill the process at every commit step, check consistency
-python benchmarks/run.py                     # index vs scan, range scans, commit cost, vs SQLite
-                                             # (writes CSV + PNG charts to benchmarks/out/)
-```
+- No joins, `UPDATE`, `AND`/`OR`, `ORDER BY` or NULLs.
+- Only the primary key is indexed, and rows are limited to 256 bytes.
+- One process at a time. There is no file locking, so opening the same file twice can corrupt it.
+- The crash harness tests the B+ Tree, pager and log directly, not through SQL.
+- On macOS, `fsync` does not flush the drive's own cache, so a power cut is riskier than a process crash.
 
-## Demo (about 10 minutes)
+The [full list](docs/design.md#11-limitations-and-future-work) gives the reasons and what I would build next.
 
-1. **Tests (30 s).** `pytest -q`: 592 tests across pager, B+ Tree, WAL, transactions, catalog, SQL and the shell.
-2. **SQL and plans (3 min).** Run the session above. Point at `EXPLAIN`: `id = 2` uses the B+ Tree, `age > 28`
-   reads every leaf. Then `BEGIN`, `DELETE`, `ROLLBACK` shows that rollback just forgets the dirty pages.
-3. **Kill it mid-commit (3 min).** The `MINIDB_FAILPOINT` variable makes the process die at an exact step of the
-   commit protocol (`docs/design.md` 6.3, 6.5):
+## Tests and benchmarks
 
-   ```
-   echo "INSERT INTO users VALUES (4, 'dave', 40);" | MINIDB_FAILPOINT=after_wal_fsync python -m minidb demo.db
-   echo "SELECT * FROM users WHERE id = 4;" | python -m minidb demo.db    # dave is there: redone from the WAL
-
-   echo "INSERT INTO users VALUES (5, 'erin', 50);" | MINIDB_FAILPOINT=before_wal_write python -m minidb demo.db
-   echo "SELECT * FROM users WHERE id = 5;" | python -m minidb demo.db    # (0 rows): it never committed
-   ```
-
-   The first process dies after the WAL (with the COMMIT record) is fsynced but before the database file is
-   written; opening the database again replays it. The second dies before anything is logged, so the insert is
-   lost, as it should be: `COMMIT` had not returned. Then run the harness, which does this hundreds of times
-   at all five failpoints plus random `SIGKILL`s: `python tests/crash/crash_test.py --runs 60`.
-4. **Benchmarks (2 min).** The charts in [`docs/img/`](docs/img/) (`docs/design.md` section 9): at 100,000 rows a
-   primary-key lookup is about 8,400x faster than a full scan; batching 1000 rows per commit inserts about 9x
-   faster than committing every row; and the same workloads on SQLite, with the reasons for the gap.
-5. **Trade-offs (1-2 min).** No-steal + redo-only means no undo code at all, at the price that a transaction must
-   fit in memory. `docs/design.md` sections 7.2 and 11 list every limitation.
-
-## Layout
-
-```
-minidb/
-  __main__.py      the SQL shell (REPL)
-  sql/             tokenizer.py -> parser.py (AST) -> executor.py (plans, Result)
-  txn.py           Database: open with recovery, BEGIN/COMMIT/ROLLBACK, auto-commit
-  catalog.py       table schemas (in a B+ Tree), row encoding
-  btree.py         B+ Tree over page ids: insert, search, range scan, delete with rebalancing
-  wal.py           log records, the commit protocol, recovery
-  pager.py         4 KB pages, page cache, dirty set, free list
-  failpoints.py    crash injection for the crash tests
-tests/             one test file per module, plus crash/crash_test.py
-benchmarks/run.py  five experiments, MiniDB and SQLite
-docs/
-  design.md        how everything works, worked examples, limitations, what I learned
-  decisions.md     every design decision with alternatives and reasons
-  bug_log.md       every non-trivial bug: symptom, root cause, fix, the test that now catches it
+```bash
+pip install pytest matplotlib                # only for tests and benchmark charts
+pytest -q                                    # all 592 tests
+python tests/crash/crash_test.py --runs 200  # crash harness
+python benchmarks/run.py                     # results go to benchmarks/out/
 ```
 
-## Limitations
+## Find your way around
 
-This is a teaching engine, not a production one: no concurrency or file locking, a transaction must fit in
-memory, only the primary key is indexed, no `UPDATE`/`AND`/`ORDER BY`/NULLs, rows are at most 256 bytes, and it
-is 2.5x to 25x slower than SQLite. The full list, with reasons, is in `docs/design.md` section 11.
+| Path | What's there |
+|---|---|
+| [`minidb/btree.py`](minidb/btree.py) | Insert, search, range scan, and delete with rebalancing |
+| [`minidb/wal.py`](minidb/wal.py) | Log format, commit protocol and recovery |
+| [`minidb/pager.py`](minidb/pager.py) | Pages, cache and free list |
+| [`minidb/txn.py`](minidb/txn.py) | Transactions and the `Database` class |
+| [`minidb/catalog.py`](minidb/catalog.py) | Table schemas and row encoding |
+| [`minidb/sql/`](minidb/sql) | Tokenizer, parser and executor |
+| [`docs/design.md`](docs/design.md) | How every part works, with worked examples |
+| [`docs/decisions.md`](docs/decisions.md) | Each design choice, the alternatives and the reasons |
+| [`docs/bug_log.md`](docs/bug_log.md) | Notable bugs, their root causes and the tests that catch them |
+
+## Background
+
+MiniDB began as a university database project. It was built with AI assistance.
+
+## License
+
+[MIT](LICENSE)
