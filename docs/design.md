@@ -37,7 +37,7 @@ deferred checkpointing, MVCC (section 11).
 
 ### 1.1 Deviations from the original plan
 
-The original plan is the "Must have" list and "Key design decisions" in `CLAUDE.md` plus the *proposed* sections
+The original plan is the "Must have" list and "Key design decisions" in the project plan, plus the *proposed* sections
 of this document. Every difference, with the reason (details in `decisions.md`):
 
 **Scope**
@@ -46,7 +46,7 @@ of this document. Every difference, with the reason (details in `decisions.md`):
 |---|---|---|---|
 | 1 | MVP includes a SQL executor and an interactive REPL | Built as planned (8.2, 8.3); multi-row `DELETE` needed a new `Database.delete_many` so that it is one statement | Deleting row by row would make each row its own auto-commit transaction |
 | 2 | Crash harness checks the consistency of the database after kills | The harness drives a bare B+ Tree whose root it keeps in the header's `catalog_root`; it does not go through `Database` or the catalog | The harness was written before the catalog existed; moving it onto `Database` is listed as future work |
-| 3 | Stretch goals (`UPDATE`, `EXPLAIN`, secondary indexes, checkpointing, MVCC) | `EXPLAIN` built (for `SELECT` and `DELETE`); the others are not | `EXPLAIN` was the one CLAUDE.md says to do first, after the MVP; the rest are future work (section 11) |
+| 3 | Stretch goals (`UPDATE`, `EXPLAIN`, secondary indexes, checkpointing, MVCC) | `EXPLAIN` built (for `SELECT` and `DELETE`); the others are not | `EXPLAIN` was the one the project plan says to do first, after the MVP; the rest are future work (section 11) |
 
 **Structure and file layout**
 
